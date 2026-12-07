@@ -88,6 +88,9 @@ def reset():
 
 
 # ---------------------------------------------------------------- 测试用例
+# 注：以下 4 个函数由 main()（及下方 unittest 入口 TestOneBot）统一传入模拟服务地址调用，
+# 显式标记 __test__ = False，避免 pytest 将其误收集为缺少 base 夹具的独立测试。
+
 
 def test_group_send(base):
     print('\n用例 1：群聊发送')
@@ -185,6 +188,13 @@ def test_unreachable(base):
     except Exception as e:
         check('返回假而不是抛异常', False,
               '抛出了 %s: %s' % (type(e).__name__, e))
+
+
+# 显式禁止 pytest 将带参辅助函数误收集为独立用例（实际回归由 TestOneBot.test_OneBot全套功能用例 统一执行）
+test_group_send.__test__ = False
+test_private_send.__test__ = False
+test_alert_pipeline.__test__ = False
+test_unreachable.__test__ = False
 
 
 # ---------------------------------------------------------------- 主流程
