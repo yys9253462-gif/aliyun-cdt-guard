@@ -403,6 +403,9 @@ console.log('--- 7. 凭据体检报告：要点名受影响的机器 ---');
   check('报告给了修复方法', /添加账号|重新填/.test(report));
   check('报告里 AK 打了码（不出现完整密钥）',
     !report.includes(FAKE_AK));
+  const tg = await import('../src/telegram.js');
+  check('单账号凭据体检报告符合电报标记安全规则（无落单星号）',
+    tg.markdownSafe(report), report.slice(0, 160));
 }
 
 console.log('--- 8. 定时体检：一切正常时保持安静（不推噪音）---');
@@ -505,17 +508,23 @@ console.log('--- 10. 配置与代码一致性：定时凭据体检有没有被�
     Boolean(codeCron) && crons.includes(codeCron),
     `代码=${codeCron} 配置=${JSON.stringify(crons)} —— 不一致则定时体检永远不触发`);
 
-  // 顺带核一下巡检那个值（同一个坑的另一个面）
-  const im = src.match(/isInspection\s*=\s*cron\s*===\s*['\"][^'\"]*['\"]\s*\|\|\s*cron\s*===\s*['\"]([^'\"]+)['\"]/);
+  // 顺带核一下巡检与日报两个定时表达式（必须显式声明且与 wrangler.toml 逐字一致）
+  const im = src.match(/isInspection\s*=\s*cron\s*===\s*['"]([^'"]+)['"]\s*;/);
   const inspCron = im ? im[1] : '';
-  check('🔴 巡检的 cron 值在「配置」与「代码」里完全一致',
+  check('🔴 巡检的 cron 值在「配置」与「代码」里完全一致（无冗余重复条件）',
     Boolean(inspCron) && crons.includes(inspCron),
     `代码=${inspCron} 配置=${JSON.stringify(crons)}`);
 
-  // 日报走的是「其余触发器」兜底分支，只要不是前两个就行，不用单独判值
-  check('凭据体检与巡检用的是两个不同的表达式（不会互相顶掉）',
-    Boolean(codeCron) && Boolean(inspCron) && codeCron !== inspCron,
-    `体检=${codeCron} 巡检=${inspCron}`);
+  const dm = src.match(/isDailyReport\s*=\s*cron\s*===\s*['"]([^'"]+)['"]\s*;/);
+  const dailyCron = dm ? dm[1] : '';
+  check('🔴 日报的 cron 值已显式匹配且与「配置」完全一致',
+    Boolean(dailyCron) && crons.includes(dailyCron),
+    `代码=${dailyCron} 配置=${JSON.stringify(crons)}`);
+
+  check('巡检、日报、凭据体检三个表达式互不相同且完整覆盖配置清单',
+    new Set([inspCron, dailyCron, codeCron]).size === 3
+      && crons.every((c) => [inspCron, dailyCron, codeCron].includes(c)),
+    `巡检=${inspCron} 日报=${dailyCron} 体检=${codeCron}`);
 }
 
 console.log('');

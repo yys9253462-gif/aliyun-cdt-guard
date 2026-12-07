@@ -201,6 +201,90 @@ if (Test-Path $batPath) {
         "解阻塞实现在 .ps1，.bat 必须用 -UnblockOnly 调用它"
 }
 
+# ---- 9. 诊断批处理合规性与魔鬼路径端到端实测（离线沙箱） ----
+$diagBatPath = Join-Path $scriptDir '诊断监控配置.bat'
+Check "诊断监控配置.bat 存在" (Test-Path -LiteralPath $diagBatPath) $diagBatPath
+if (Test-Path -LiteralPath $diagBatPath) {
+    $diagBytes = [System.IO.File]::ReadAllBytes($diagBatPath)
+    $diagText = [System.Text.Encoding]::ASCII.GetString($diagBytes)
+    $diagLfOnly = ([regex]::Matches($diagText, "(?<!\r)\n")).Count
+    $diagNonAscii = 0
+    foreach ($b in $diagBytes) { if ($b -gt 127) { $diagNonAscii++ } }
+    Check "诊断监控配置.bat 严格 CRLF 且纯 ASCII" ($diagLfOnly -eq 0 -and $diagNonAscii -eq 0) "裸 LF：$diagLfOnly，非 ASCII：$diagNonAscii"
+}
+
+Check "安装.ps1 使用 -LiteralPath 避免方括号路径误判" ($text -match 'Test-Path\s+-LiteralPath')
+Check "安装.ps1 不再通过拼接 -c 命令串启动 menu.sh" (-not ($text -match '\$bashCmd\s*=\s*"cd\s+'''))
+
+if ($found -and (Test-Path -LiteralPath $batPath) -and (Test-Path -LiteralPath $diagBatPath)) {
+    $sandbox = Join-Path ([System.IO.Path]::GetTempPath()) ("cdt_launcher_e2e_" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        foreach ($dirName in @('cdt-guard (1)', 'cdt-guard! [1]', "John's folder (2)", '中文 目录 (1)')) {
+            $sub = Join-Path (Join-Path $sandbox $dirName) 'cdt-guard-worker'
+            New-Item -ItemType Directory -Path $sub -Force | Out-Null
+            Copy-Item -LiteralPath $batPath -Destination (Join-Path $sub '启动.bat')
+            Copy-Item -LiteralPath $launcher -Destination (Join-Path $sub '安装.ps1')
+            Copy-Item -LiteralPath $diagBatPath -Destination (Join-Path $sub '诊断监控配置.bat')
+            [System.IO.File]::WriteAllBytes((Join-Path $sub 'menu.sh'), [System.Text.Encoding]::UTF8.GetBytes("#!/usr/bin/env bash`necho MENU_E2E_OK`nexit 0`n"))
+            [System.IO.File]::WriteAllBytes((Join-Path $sub 'diagnose-config.sh'), [System.Text.Encoding]::UTF8.GetBytes("#!/usr/bin/env bash`necho DIAG_E2E_OK`nexit 0`n"))
+
+            # 用 Process 管道喂入回车让 pause 立刻返回，验证真实 cmd -> ps1 -> bash 链路
+            $psi1 = New-Object System.Diagnostics.ProcessStartInfo
+            $psi1.FileName = 'cmd.exe'
+            $psi1.Arguments = '/c "' + (Join-Path $sub '启动.bat') + '"'
+            $psi1.RedirectStandardInput = $true
+            $psi1.RedirectStandardOutput = $true
+            $psi1.RedirectStandardError = $true
+            $psi1.UseShellExecute = $false
+            $psi1.CreateNoWindow = $true
+            $p1 = [System.Diagnostics.Process]::Start($psi1)
+            $p1.StandardInput.Write("`r`n`r`n`r`n")
+            $p1.StandardInput.Close()
+            $out1 = $p1.StandardOutput.ReadToEnd()
+            $null = $p1.WaitForExit(20000)
+            Check ("魔鬼路径「$dirName」启动.bat 端到端通过") ($p1.HasExited -and $p1.ExitCode -eq 0 -and $out1 -match 'MENU_E2E_OK') ("退出码：" + $p1.ExitCode)
+
+            $psi2 = New-Object System.Diagnostics.ProcessStartInfo
+            $psi2.FileName = 'cmd.exe'
+            $psi2.Arguments = '/c "' + (Join-Path $sub '诊断监控配置.bat') + '"'
+            $psi2.RedirectStandardInput = $true
+            $psi2.RedirectStandardOutput = $true
+            $psi2.RedirectStandardError = $true
+            $psi2.UseShellExecute = $false
+            $psi2.CreateNoWindow = $true
+            $p2 = [System.Diagnostics.Process]::Start($psi2)
+            $p2.StandardInput.Write("`r`n`r`n")
+            $p2.StandardInput.Close()
+            $out2 = $p2.StandardOutput.ReadToEnd()
+            $null = $p2.WaitForExit(20000)
+            Check ("魔鬼路径「$dirName」诊断监控配置.bat 端到端通过") ($p2.HasExited -and $p2.ExitCode -eq 0 -and $out2 -match 'DIAG_E2E_OK') ("退出码：" + $p2.ExitCode)
+        }
+
+        # 验证非零退出码经 menu.sh -> 安装.ps1 -> 启动.bat 准确透传
+        $rcDir = Join-Path $sandbox 'rc-pass (1)'
+        New-Item -ItemType Directory -Path $rcDir -Force | Out-Null
+        Copy-Item -LiteralPath $batPath -Destination (Join-Path $rcDir '启动.bat')
+        Copy-Item -LiteralPath $launcher -Destination (Join-Path $rcDir '安装.ps1')
+        [System.IO.File]::WriteAllBytes((Join-Path $rcDir 'menu.sh'), [System.Text.Encoding]::UTF8.GetBytes("#!/usr/bin/env bash`nexit 7`n"))
+        $psi3 = New-Object System.Diagnostics.ProcessStartInfo
+        $psi3.FileName = 'cmd.exe'
+        $psi3.Arguments = '/c "' + (Join-Path $rcDir '启动.bat') + '"'
+        $psi3.RedirectStandardInput = $true
+        $psi3.RedirectStandardOutput = $true
+        $psi3.RedirectStandardError = $true
+        $psi3.UseShellExecute = $false
+        $psi3.CreateNoWindow = $true
+        $p3 = [System.Diagnostics.Process]::Start($psi3)
+        $p3.StandardInput.Write("`r`n`r`n`r`n")
+        $p3.StandardInput.Close()
+        $null = $p3.StandardOutput.ReadToEnd()
+        $null = $p3.WaitForExit(20000)
+        Check "menu.sh 非零退出码（7）经启动器完整透传" ($p3.HasExited -and $p3.ExitCode -eq 7) ("实际退出码：" + $p3.ExitCode)
+    } finally {
+        Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "  ------------------------------------------------------------" -ForegroundColor DarkGray
 Write-Host ("  通过 $pass 项，失败 $fail 项") -ForegroundColor $(if ($fail -eq 0) { 'Green' } else { 'Red' })
 Write-Host ""

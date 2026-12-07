@@ -272,11 +272,19 @@ await common.appendTrafficHistory(env, 'i-other', '另一台', 5.5);
 history = await common.loadHistory(env);
 check('不同机器各自成条', history.length === 2, `实际 ${history.length} 条`);
 
-// 负数 / 空值不应写入（代表查询失败，写进去会污染趋势）
-await common.appendTrafficHistory(env, 'i-fail', '查询失败的机器', -1);
-history = await common.loadHistory(env);
-check('查询失败（负数）不写入台账',
-  !history.some((p) => p.instance_id === 'i-fail'), JSON.stringify(history));
+  // 负数 / 空值不应写入（代表查询失败，写进去会污染趋势）
+  await common.appendTrafficHistory(env, 'i-fail', '查询失败的机器', -1);
+  await common.appendTrafficHistoryBatch(env, [
+    { instanceId: 'i-empty-str', name: '空串流量', trafficGb: '' },
+    { instanceId: 'i-bool-false', name: '布尔流量', trafficGb: false },
+    { instanceId: 'i-inf', name: '无穷流量', trafficGb: Infinity },
+  ]);
+  history = await common.loadHistory(env);
+  check('查询失败（负数）不写入台账',
+    !history.some((p) => p.instance_id === 'i-fail'), JSON.stringify(history));
+  check('空串/布尔/无穷等非法流量不写入台账',
+    !history.some((p) => ['i-empty-str', 'i-bool-false', 'i-inf'].includes(p.instance_id)),
+    JSON.stringify(history));
 
 // 台账不能超过 60 天（这里用大量写入模拟不现实，改为验证接口存在且不报错）
 check('台账字段齐备（供周报使用）',
@@ -586,6 +594,56 @@ console.log('--- 11. 🔴 KV 写入失败（额度用尽）不能让巡检崩溃
   check('巡检后锁值已更新为本次时间', typeof st[guard.MANUAL_INSPECTION_LOCK] === 'number');
 
   globalThis.fetch = realFetch2;
+}
+
+// ---------------------------------------------------------------------------
+// 第 14 组：定时任务显式路由与群聊管理员鉴权清洗
+// ---------------------------------------------------------------------------
+{
+  console.log('第 14 组：定时任务显式路由与群聊权限边界');
+  const { default: worker } = await import('../src/index.js');
+  const { isAuthorized } = await import('../src/bot-listener.js');
+
+  check('群聊 admin_ids 含首尾空格仍能准确识别合法管理员',
+    isAuthorized({ telegram: { chat_id: '-100123456', admin_ids: [' 42 '] } }, '-100123456', 42) === true);
+  check('群聊 admin_ids 含空项不会误放行空发送者',
+    isAuthorized({ telegram: { chat_id: '-100123456', admin_ids: ['', null] } }, '-100123456', null) === false);
+
+  // 未知定时表达式绝不误触发每日报表发送
+  const kv = new FakeKV();
+  const localEnv = { CDT_GUARD_KV: kv, TELEGRAM_BOT_TOKEN: '111:FAKE-TOKEN' };
+  await common.saveConfig(localEnv, {
+    telegram: { chat_id: '123456' },
+    users: [{ name: '测试机', instance_id: 'i-a', region: 'ap-southeast-6', ak: 'LTAI-FAKE', sk: 'FAKE', traffic_limit: 180 }],
+  });
+  const tgSent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('api.telegram.org')) {
+      tgSent.push(String(init.body || ''));
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }), text: async () => '{"ok":true}' };
+    }
+    const body = JSON.stringify({ RequestId: 'x', TrafficDetails: [], Instances: { Instance: [{ Status: 'Running' }] } });
+    return { ok: true, status: 200, text: async () => body, json: async () => JSON.parse(body) };
+  };
+  const origLog = console.log;
+  const logs = [];
+  console.log = (...a) => logs.push(a.join(' '));
+  try {
+    await worker.scheduled({ cron: '0 9 * * *' }, localEnv, {});
+    check('未知定时表达式（0 9 * * *）不会误发每日报表',
+      tgSent.length === 0 && logs.some((l) => l.includes('未知定时表达式')),
+      `tgSent=${tgSent.length} logs=${logs.join(' | ')}`);
+
+    tgSent.length = 0;
+    await worker.scheduled({ cron: '0 1 * * *' }, localEnv, {});
+    check('合法日报定时表达式（0 1 * * *）照常发送每日报表',
+      tgSent.some((s) => s.includes('每日报表')), tgSent.join('\n'));
+  } finally {
+    console.log = origLog;
+    globalThis.fetch = origFetch;
+  }
 }
 
 // ---------------------------------------------------------------------------

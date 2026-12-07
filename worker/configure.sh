@@ -15,16 +15,20 @@
 
 set -u
 
-DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 # 直接运行时（bash configure.sh）目录不对才需要退出；
 # 被 menu.sh 引用时由调用方负责，这里不该杀进程。
-cd "$DIR" 2>/dev/null || { echo "无法进入项目目录"; exit 1; }
+cd "$DIR" 2>/dev/null || { echo "无法进入项目目录"; return 1 2>/dev/null || exit 1; }
 
 # 颜色与输出函数：公共库，三个脚本共用同一份（见 lib-ui.sh 里的说明）
 # shellcheck source=lib-ui.sh
 . ./lib-ui.sh
 # shellcheck source=lib-kv.sh
 . ./lib-kv.sh
+if [ -f "./lib-preflight.sh" ]; then
+  # shellcheck source=lib-preflight.sh
+  . ./lib-preflight.sh
+fi
 
 # 临时文件路径。
 # ⚠️ 不要在这里直接 mktemp —— 那样一来「被引用」时就已经建了个空文件，
@@ -97,23 +101,83 @@ ensure_wrangler() {
 #
 # 另外：配置还没写过时，接口会返回 404。这是**正常情况**，不是错误，
 #      所以要把报错信息丢掉（2>/dev/null），只认「有没有拿到内容」。
+# 解析可用的 node 路径（兼容项目自动安装在本地目录的 Node）
+resolve_node_bin() {
+  if declare -F preflight_use_local_node >/dev/null 2>&1; then
+    preflight_use_local_node 2>/dev/null || true
+  fi
+  local nb=""
+  nb="$(command -v node 2>/dev/null || true)"
+  if [ -z "$nb" ] && declare -F local_node_bindir >/dev/null 2>&1; then
+    local lb=""
+    lb="$(local_node_bindir 2>/dev/null || true)"
+    if [ -n "$lb" ] && [ -x "$lb/node" ]; then
+      nb="$lb/node"
+    elif [ -n "$lb" ] && [ -x "$lb/node.exe" ]; then
+      nb="$lb/node.exe"
+    fi
+  fi
+  printf '%s' "$nb"
+}
+
+# 从原始 KV 响应中提取合法 JSON 对象（兼容单行与多行 JSON，剥离 wrangler 前导提示行）
+extract_config_json() {
+  local raw="$1" node_bin="$2"
+  if [ -n "$node_bin" ]; then
+    printf '%s' "$raw" | "$node_bin" -e '
+      let d = "";
+      process.stdin.on("data", c => d += c).on("end", () => {
+        const text = d.trim();
+        if (!text || text === "Value not found") { process.exit(2); }
+        const start = text.indexOf("{");
+        if (start < 0) { process.exit(3); }
+        try {
+          const obj = JSON.parse(text.slice(start));
+          if (!obj || typeof obj !== "object" || Array.isArray(obj)) process.exit(3);
+          process.stdout.write(JSON.stringify(obj));
+        } catch (_e) {
+          process.exit(3);
+        }
+      });
+    ' 2>/dev/null
+    return $?
+  fi
+  local one_line=""
+  one_line="$(printf '%s\n' "$raw" | grep -E '^\{.*\}$' | head -1 || true)"
+  if [ -n "$one_line" ]; then
+    printf '%s' "$one_line"
+    return 0
+  fi
+  return 3
+}
+
 show_current() {
   step "当前配置"
-  local raw
-  raw="$(kvx kv key get config --binding CDT_GUARD_KV --text 2>/dev/null || true)"
+  local raw="" rc=0 node_bin="" parsed=""
+  node_bin="$(resolve_node_bin)"
+  raw="$(kvx kv key get config --binding CDT_GUARD_KV --text 2>&1)" || rc=$?
 
-  # 把 wrangler 的各种噪音清掉，只留真正的配置内容。
-  # 这些噪音包括：代理提示、版本警告、404 的英文报错、日志路径等。
-  # 判据很简单：**真正的配置一定是以 { 开头的 JSON**。
-  # 所以最稳的做法是直接找那行 JSON，而不是一条条列黑名单。
-  raw="$(printf '%s\n' "$raw" | grep -E '^\{.*\}$' | head -1 || true)"
-
-  # 若没有 JSON 内容，且输出里出现过 404 / Not Found，说明是「还没配过」
-  if [ -z "$raw" ]; then
-    warn "还没有配置过（这是正常的，第一次配都这样）。"
+  if [ "$rc" -ne 0 ]; then
+    # 严禁把「读取失败（未登录/断网/存储未配）」谎报为「还没有配置过」
+    if kv_confirm_config_missing "$node_bin"; then
+      warn "还没有配置过（这是正常的，第一次配都这样）。"
+    else
+      err "读取云端配置失败（可能是未登录、网络不通或存储编号未配置）。"
+    fi
     return 1
   fi
-  print_config_pretty "$raw"
+
+  local extract_rc=0
+  parsed="$(extract_config_json "$raw" "$node_bin")" || extract_rc=$?
+  if [ "$extract_rc" -eq 2 ]; then
+    warn "还没有配置过（这是正常的，第一次配都这样）。"
+    return 1
+  elif [ "$extract_rc" -ne 0 ] || [ -z "$parsed" ]; then
+    err "云端返回内容无法解析为合法配置 JSON，请先排查网络或存储状态。"
+    return 1
+  fi
+
+  print_config_pretty "$parsed"
   return 0
 }
 
@@ -131,12 +195,12 @@ show_current() {
 print_config_pretty() {
   local raw="$1"
   local node_bin=""
-  node_bin="$(command -v node 2>/dev/null || true)"
+  node_bin="$(resolve_node_bin)"
 
   # 没有 node 就退回「打码后的原始 JSON」——
   # 虽然不好看，但**绝不再泄露明文密钥**。
   if [ -z "$node_bin" ]; then
-    printf "%s\n" "$raw" | sed -E 's/"sk":"[^"]*"/"sk":"已隐藏"/g'
+    printf "%s\n" "$raw" | sed -E 's/"sk"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"/"sk":"已隐藏"/g; s/"ak"[[:space:]]*:[[:space:]]*"([^"\\]{6})([^"\\]|\\.)*"/"ak":"\1****"/g'
     printf "\n"
     warn "本机没装 Node.js，无法排版显示；密钥已隐藏。"
     return 0
@@ -255,10 +319,10 @@ check_limit() {
   return 1
 }
 
-# Telegram 数字 ID：必须是纯数字（且至少 5 位，太短肯定填错了）
+# Telegram 数字 ID：必须是首位非零的纯数字（至少 5 位，与 bind-chat.mjs 保持同一口径）
 check_chat_id() {
   local v="$1"
-  if printf '%s' "$v" | grep -qE '^[0-9]{5,}$'; then
+  if printf '%s' "$v" | grep -qE '^[1-9][0-9]{4,}$'; then
     return 0
   fi
   err "这不像一个 Telegram 数字 ID：「${v}」"
@@ -329,7 +393,7 @@ ask_cdt_site() {
   printf "  · ${CYAN}国际站${RESET}（alibabacloud.com）—— 输入国际站的 CDT 查询端点\n"
   printf "    （不确定就留空用默认，配完发现数字不对再改）\n"
   local answer=""
-  read -r -p "   端点（直接回车用默认）： " answer
+  read -r -p "   端点（直接回车用默认）： " answer || answer=""
   answer="$(printf '%s' "$answer" | tr -d '[:space:]')"
 
   if [ -n "$answer" ]; then
@@ -365,7 +429,12 @@ ask_one_machine() {
   printf "\n${BOLD}--- 第 %s 台机器 ---${RESET}\n" "$index"
 
   printf "① 给它起个名字（你认得出来就行，比如「菲律宾节点」）\n"
-  read -r -p "   名字： " name
+  local name=""
+  if ! read -r -p "   名字： " name; then
+    err "读取输入失败（输入流已结束）。已中断本次配置。"
+    return 1
+  fi
+  name="$(printf '%s' "$name" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
   [ -z "$name" ] && { warn "名字不能为空，跳过这台。"; return 1; }
 
   printf "② 实例 ID。在阿里云控制台实例列表里能找到，以 i- 开头，\n"
@@ -386,16 +455,30 @@ ask_one_machine() {
   else
     printf "④ AccessKey ID 与 Secret。在阿里云「访问控制」里创建，\n"
     printf "   建议用只读+开关机权限的子账号。\n"
-    read -r -p "   AccessKey ID： " ak
+    if ! read -r -p "   AccessKey ID： " ak; then
+      err "读取输入失败（输入流已结束）。已中断本次配置。"
+      return 1
+    fi
+    ak="$(printf '%s' "$ak" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     [ -z "$ak" ] && { warn "AccessKey ID 不能为空，跳过这台。"; return 1; }
-    read -r -s -p "   AccessKey Secret（输入时不显示）： " sk
+    if ! read -r -s -p "   AccessKey Secret（输入时不显示）： " sk; then
+      printf "\n"
+      err "读取输入失败（输入流已结束）。已中断本次配置。"
+      return 1
+    fi
     printf "\n"
+    sk="$(printf '%s' "$sk" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     [ -z "$sk" ] && { warn "AccessKey Secret 不能为空，跳过这台。"; return 1; }
   fi
 
   printf "⑤ 流量阈值（GB）。超过这个数就自动关机止损。\n"
   printf "   非中国内地免费额度是 200GB，建议填 180 留点缓冲。\n"
-  read -r -p "   阈值（直接回车用 180）： " limit
+  local limit=""
+  if ! read -r -p "   阈值（直接回车用 180）： " limit; then
+    err "读取输入失败（输入流已结束）。已中断本次配置。"
+    return 1
+  fi
+  limit="$(printf '%s' "$limit" | tr -d ' \t\r\n')"
   [ -z "$limit" ] && limit="180"
   # 阈值同样要校验：填个「abc」就会写进 JSON 变成非法数字，
   # 后端比较时比不出来，机器等于没被监控。所以也拦一下。
@@ -404,10 +487,17 @@ ask_one_machine() {
     limit="180"
   fi
 
-  # 地区所在地域判断（给用户一个明确反馈）
+  # 地区所在地域判断（给用户一个明确反馈）：中国香港 cn-hongkong 属于非中国内地 200GB 池
   case "$region" in
-    cn-*)  printf "   已识别为「中国内地」地域，免费额度按 20GB 算。\n" ;;
-    *)     printf "   已识别为「非中国内地」地域，免费额度按 200GB 算。\n" ;;
+    cn-hongkong)
+      printf "   已识别为「非中国内地」地域（中国香港），免费额度按 200GB 算。\n"
+      ;;
+    cn-*)
+      printf "   已识别为「中国内地」地域，免费额度按 20GB 算。\n"
+      ;;
+    *)
+      printf "   已识别为「非中国内地」地域，免费额度按 200GB 算。\n"
+      ;;
   esac
 
   # 追加到临时文件（每行一个 JSON 对象）
@@ -420,9 +510,15 @@ ask_one_machine() {
   #    普通用户根本联系不到「名字里有个引号」这件事上。
   #    JSON.stringify 会把引号、反斜杠、换行都正确转义，
   #    从根上杜绝这一类问题。
+  local node_bin=""
+  node_bin="$(resolve_node_bin)"
+  if [ -z "$node_bin" ]; then
+    err "生成配置失败（未找到 Node.js）。请确认 Node.js 已正确安装。"
+    return 1
+  fi
   local json_line
   json_line="$(NAME="$name" INSTANCE_ID="$instance_id" REGION="$region" \
-      AK="$ak" SK="$sk" LIMIT="$limit" CDT_ENDPOINT="$CDT_ENDPOINT_OPT" node -e '
+      AK="$ak" SK="$sk" LIMIT="$limit" CDT_ENDPOINT="$CDT_ENDPOINT_OPT" "$node_bin" -e '
     const payload = {
       name: process.env.NAME,
       instance_id: process.env.INSTANCE_ID,
@@ -441,6 +537,7 @@ ask_one_machine() {
     return 1
   fi
   printf '%s\n' "$json_line" >> "$TEMP_JSON"
+  chmod 600 "$TEMP_JSON" 2>/dev/null || true
   ok "第 $index 台已记录：$name"
   return 0
 }
@@ -457,12 +554,18 @@ ask_one_machine() {
 #   用 node 跑一段内联脚本，逐地域扫一遍。
 scan_account_instances() {
   local ak="$1" sk="$2"
+  local node_bin=""
+  node_bin="$(resolve_node_bin)"
+  if [ -z "$node_bin" ]; then
+    return 1
+  fi
 
-  AK="$ak" SK="$sk" node -e '
+  AK="$ak" SK="$sk" "$node_bin" -e '
     const crypto = require("crypto");
     const AK = process.env.AK, SK = process.env.SK;
     const pe = s => encodeURIComponent(s)
-      .replace(/\+/g,"%20").replace(/\*/g,"%2A").replace(/%7E/g,"~");
+      .replace(/!/g, "%21").replace(/\x27/g, "%27").replace(/\(/g, "%28")
+      .replace(/\)/g, "%29").replace(/\*/g, "%2A").replace(/%7E/g, "~");
 
     // 地域代码 -> 中文名（与 src/region-names.js 保持同一份口径，别只改一边）
     const REGION_CN = {
@@ -498,6 +601,7 @@ scan_account_instances() {
         method:"POST",
         headers:{"Content-Type":"application/x-www-form-urlencoded"},
         body: qs+"&Signature="+pe(sig),
+        signal: AbortSignal.timeout(15000),
       });
       return JSON.parse(await res.text());
     }
@@ -626,7 +730,11 @@ run_configure() {
     return 1
   fi
 
-  : > "$TEMP_JSON"
+  # 每次进入全量配置时重置账号归属状态，避免复用同一会话前一次的站点选择
+  CDT_SITE_ASKED=0
+  CDT_ENDPOINT_OPT=""
+
+  (umask 077; : > "$TEMP_JSON")
 
   # ---- 账号归属（国内站 / 国际站）----
   # 必须在这里问：问到的端点要写进后面每台机器的 JSON。
@@ -642,10 +750,16 @@ run_configure() {
   # 新手手滑多按一下回车很正常，不该因此从头再来一遍。
   local chat_id=""
   while true; do
-    read -r -p "你的数字 ID（不想配了就输 q）： " chat_id
+    if ! read -r -p "你的数字 ID（不想配了就输 q）： " chat_id; then
+      err "读取输入失败（输入流已结束）。已中断本次配置，未写入任何内容。"
+      rm -f "$TEMP_JSON"
+      return 1
+    fi
+    chat_id="$(printf '%s' "$chat_id" | tr -d ' \t\r\n')"
     case "$chat_id" in
       q|Q)
         info "已取消，没有修改任何配置。"
+        rm -f "$TEMP_JSON"
         return 1
         ;;
     esac
@@ -665,7 +779,8 @@ run_configure() {
       index=$((index + 1))
     fi
     printf "\n还要再填一台吗？(y/N) "
-    read -r answer
+    local answer=""
+    read -r answer || break
     case "$answer" in
       [Yy]*) ;;
       *) break ;;
@@ -688,13 +803,14 @@ run_configure() {
   step "写入前确认"
   printf "即将写入的配置（机器密钥已打码）：\n\n"
   printf "%s\n" "$full_json" \
-    | sed -E 's/"sk":"[^"]*"/"sk":"[已隐藏]"/g; s/"ak":"([^"]{6})[^"]*"/"ak":"\1****"/g'
+    | sed -E 's/"sk"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"/"sk":"[已隐藏]"/g; s/"ak"[[:space:]]*:[[:space:]]*"([^"\\]{6})([^"\\]|\\.)*"/"ak":"\1****"/g'
   printf "\n"
 
-  read -r -p "确认写入？(Y/n) " confirm
-  case "$confirm" in
-    [Nn]*) err "已取消，没有写入任何内容。"; rm -f "$TEMP_JSON"; return 1 ;;
-  esac
+  if ! confirm_danger "确认写入？（要写入请输入 y）"; then
+    err "已取消，没有写入任何内容。"
+    rm -f "$TEMP_JSON"
+    return 1
+  fi
 
   # ---- 写入 KV ----
   # ⚠️ 两处坑，都要避开：
@@ -707,7 +823,8 @@ run_configure() {
   #        但线上其实没变 —— 用户下次读又读不到，白配一场。
   step "写入配置"
   local cfg_file=".config-payload.json"
-  printf '%s' "$full_json" > "$cfg_file"
+  (umask 077; printf '%s' "$full_json" > "$cfg_file")
+  chmod 600 "$cfg_file" 2>/dev/null || true
 
   # 演练模式：只展示不写入。给测试和新手「先看一遍」用。
   if [ -n "${CDT_GUARD_DRY_RUN:-}" ]; then
@@ -721,8 +838,10 @@ run_configure() {
     ok "配置已写入。"
     rm -f "$cfg_file"
   else
+    local remote_hint=""
+    [ "$(kv_remote_flag)" = "set" ] && remote_hint=" --remote"
     err "写入失败。请把下面这条命令的输出发给我："
-    printf "   npx wrangler kv key put config --binding CDT_GUARD_KV --path %s\n" "$cfg_file"
+    printf "   npx wrangler kv key put config --binding CDT_GUARD_KV --path %s%s\n" "$cfg_file" "$remote_hint"
     printf "（配置文件已留在 %s，方便重试）\n" "$cfg_file"
     rm -f "$TEMP_JSON"
     return 1
@@ -755,44 +874,64 @@ run_add_account() {
   printf "适合：你还有另一个阿里云账号，想一起监控。\n\n"
 
   # ---- 1. 先读出现有配置（要保留它）----
-  # ⚠️ 这里原先写死了 node 的绝对路径，换台机器就找不到 node 直接报错。
-  #    统一用 command -v 动态取，取不到再给出人话提示。
   local node_bin=""
-  node_bin="$(command -v node 2>/dev/null || true)"
+  node_bin="$(resolve_node_bin)"
   if [ -z "$node_bin" ]; then
     err "没找到 Node.js，无法解析现有配置。"
     printf "   请先在菜单里选「1 环境体检」，按提示装好 Node.js。\n"
     return 1
   fi
 
-  local raw=""
+  local raw="" kv_rc=0 existing_cfg="{}" existing_users="[]" existing_chat=""
   # 走 kvx：wrangler 4.x 不加 --remote 会读本地空存储，导致
-  #「添加账号」时看不到已有机器，误把用户的配置覆盖掉。
-  raw="$(kvx kv key get config --binding CDT_GUARD_KV --text 2>/dev/null || true)"
-  raw="$(printf '%s\n' "$raw" | grep -E '^\{.*\}$' | head -1 || true)"
+  # 「添加账号」时看不到已有机器，误把用户的配置覆盖掉。
+  # 更关键：绝不能把「读取失败（网络/鉴权/存储异常）」当成「没有配置」，否则会覆盖清空旧机器！
+  raw="$(kvx kv key get config --binding CDT_GUARD_KV --text 2>&1)" || kv_rc=$?
 
-  local existing_users="[]"
-  local existing_chat=""
-  if [ -n "$raw" ]; then
-    existing_users="$(printf '%s' "$raw" | "$node_bin" -e '
-      let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
-        try{const o=JSON.parse(d);console.log(JSON.stringify(Array.isArray(o.users)?o.users:[]));}
-        catch(e){console.log("[]");}})')"
-    existing_chat="$(printf '%s' "$raw" | "$node_bin" -e '
-      let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
-        try{const o=JSON.parse(d);console.log(String(o.telegram?.chat_id||""));}
-        catch(e){console.log("");}})')"
-
-    local cnt=0
-    cnt="$(printf '%s' "$existing_users" | "$node_bin" -e '
-      let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
-        try{console.log(JSON.parse(d).length);}catch(e){console.log(0);}})')"
-
-    if [ "$cnt" -gt 0 ] 2>/dev/null; then
-      printf "现有配置里有 ${BOLD}%s${RESET} 台机器：\n" "$cnt"
-      printf '%s' "$existing_users" | "$node_bin" -e '
+  if [ "$kv_rc" -ne 0 ]; then
+    if kv_confirm_config_missing "$node_bin"; then
+      warn "当前还没有任何配置。"
+      printf "      这会是第一个账号。\n\n"
+    else
+      err "读取云端现有配置失败（网络、登录态或存储编号异常），已中止添加，绝不覆盖任何原有机器。"
+      return 1
+    fi
+  else
+    local extract_rc=0 parsed_cfg=""
+    parsed_cfg="$(extract_config_json "$raw" "$node_bin")" || extract_rc=$?
+    if [ "$extract_rc" -eq 2 ]; then
+      warn "当前还没有任何配置。"
+      printf "      这会是第一个账号。\n\n"
+    elif [ "$extract_rc" -ne 0 ] || [ -z "$parsed_cfg" ]; then
+      err "现有云端配置 JSON 无法解析，已中止添加，避免破坏原配置。"
+      return 1
+    else
+      existing_cfg="$parsed_cfg"
+      existing_users="$(printf '%s' "$existing_cfg" | "$node_bin" -e '
         let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
-          try{
+          const o=JSON.parse(d);
+          if(o.users !== undefined && !Array.isArray(o.users)) process.exit(1);
+          process.stdout.write(JSON.stringify(Array.isArray(o.users)?o.users:[]));
+        })')" || {
+        err "现有云端配置的 users 字段格式异常，已中止添加。"
+        return 1
+      }
+      existing_chat="$(printf '%s' "$existing_cfg" | "$node_bin" -e '
+        let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
+          const o=JSON.parse(d);
+          process.stdout.write(String((o.telegram && o.telegram.chat_id) || ""));
+        })')"
+
+      local cnt=0
+      cnt="$(printf '%s' "$existing_users" | "$node_bin" -e '
+        let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
+          console.log(JSON.parse(d).length);
+        })')"
+
+      if [ "$cnt" -gt 0 ] 2>/dev/null; then
+        printf "现有配置里有 ${BOLD}%s${RESET} 台机器：\n" "$cnt"
+        printf '%s' "$existing_users" | "$node_bin" -e '
+          let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
             const u=JSON.parse(d);
             const seen=new Set();
             for(const m of u){
@@ -802,12 +941,10 @@ run_add_account() {
               seen.add(label);
             }
             if(seen.size>1) console.log("\n  → 当前已有 "+seen.size+" 个账号，新账号会并列显示在「账号汇总」里。");
-          }catch(e){}})'
-      printf "\n"
+          })'
+        printf "\n"
+      fi
     fi
-  else
-    warn "当前还没有任何配置。"
-    printf "      这会是第一个账号。\n\n"
   fi
 
   # ---- 2. 问新账号的凭据 ----
@@ -817,10 +954,19 @@ run_add_account() {
   printf "${YELLOW}建议给子账号，只放开机和查询权限，别用主账号的。${RESET}\n\n"
 
   local ak="" sk=""
-  read -r -p "AccessKey ID： " ak
+  if ! read -r -p "AccessKey ID： " ak; then
+    err "读取输入失败（输入流已结束）。"
+    return 1
+  fi
+  ak="$(printf '%s' "$ak" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
   [ -z "$ak" ] && { err "AccessKey ID 不能为空。"; return 1; }
-  read -r -s -p "AccessKey Secret（输入时不显示）： " sk
+  if ! read -r -s -p "AccessKey Secret（输入时不显示）： " sk; then
+    printf "\n"
+    err "读取输入失败（输入流已结束）。"
+    return 1
+  fi
   printf "\n"
+  sk="$(printf '%s' "$sk" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
   [ -z "$sk" ] && { err "AccessKey Secret 不能为空。"; return 1; }
 
   # ---- 3. 用这对凭据去查这个账号下有哪些机器 ----
@@ -838,9 +984,11 @@ run_add_account() {
   fi
 
   # ---- 4. 逐台填（自动带好新账号的 AK/SK）----
-  : > "$TEMP_JSON"
+  (umask 077; : > "$TEMP_JSON")
   # 新账号可能和现有账号不同站（比如现有的是国内站、新加的是国际站），
-  # 所以这里也问一次（同一会话内只问一次，由 CDT_SITE_ASKED 记忆）。
+  # 因此每次「添加账号」均重置归属标记并单独询问新账号的端点。
+  CDT_SITE_ASKED=0
+  CDT_ENDPOINT_OPT=""
   ask_cdt_site
   local added=0 index=1
   while true; do
@@ -849,7 +997,8 @@ run_add_account() {
       index=$((index + 1))
     fi
     printf "\n还要再加一台吗？(y/N) "
-    read -r answer
+    local answer=""
+    read -r answer || break
     case "$answer" in
       [Yy]*) ;;
       *) break ;;
@@ -862,17 +1011,22 @@ run_add_account() {
     return 1
   fi
 
-  # ---- 5. 追加到现有配置（关键：保留旧机器）----
+  # ---- 5. 追加到现有配置（关键：保留旧机器及原有其他配置字段）----
   local new_users=""
   new_users="$(paste -sd, "$TEMP_JSON")"
 
-  # chat_id：原来有就沿用，没有就问一次（同样支持重试）
+  # chat_id：原来有就沿用，没有就问一次（同样支持重试与 EOF 保护）
   local chat="$existing_chat"
   if [ -z "$chat" ]; then
     printf "\n还需要你的 Telegram 数字 ID（只有你能操作机器人）。\n"
     printf "在 Telegram 搜 ${CYAN}@userinfobot${RESET}，它会回你一串数字。\n"
     while true; do
-      read -r -p "数字 ID（不想配了就输 q）： " chat
+      if ! read -r -p "数字 ID（不想配了就输 q）： " chat; then
+        err "读取输入失败（输入流已结束），未做任何修改。"
+        rm -f "$TEMP_JSON"
+        return 1
+      fi
+      chat="$(printf '%s' "$chat" | tr -d ' \t\r\n')"
       case "$chat" in
         q|Q) info "已取消，未做任何修改。"; rm -f "$TEMP_JSON"; return 1 ;;
       esac
@@ -881,14 +1035,18 @@ run_add_account() {
     done
   fi
 
-  # 用 node 安全合并（避免手拼 JSON 出错）
+  # 用 node 安全合并（保留原有顶层字段与 telegram 其余字段，绝不丢数据）
   local merged=""
-  merged="$(EXISTING="$existing_users" NEW="$new_users" CHAT="$chat" \
+  merged="$(EXISTING_CFG="$existing_cfg" NEW="$new_users" CHAT="$chat" \
     "$node_bin" -e '
-      const oldUsers = JSON.parse(process.env.EXISTING || "[]");
+      const base = JSON.parse(process.env.EXISTING_CFG || "{}");
+      const oldUsers = Array.isArray(base.users) ? base.users : [];
       const newUsers = JSON.parse("[" + (process.env.NEW || "") + "]");
-      const merged = oldUsers.concat(newUsers);
-      console.log(JSON.stringify({telegram:{chat_id:process.env.CHAT}, users: merged}));
+      const out = Object.assign({}, base, {
+        telegram: Object.assign({}, base.telegram || {}, { chat_id: process.env.CHAT }),
+        users: oldUsers.concat(newUsers),
+      });
+      process.stdout.write(JSON.stringify(out));
     ')"
 
   if [ -z "$merged" ]; then
@@ -899,17 +1057,11 @@ run_add_account() {
 
   # ---- 6. 展示确认 ----
   step "写入前确认"
-  # ⚠️ 这里原先写死了 node 的绝对路径（某台机器的本地路径），
-  #    换台机器就找不到 node，会直接报错。必须用 command -v 动态取。
-  local node_bin=""
-  node_bin="$(command -v node 2>/dev/null || true)"
   local total="?"
-  if [ -n "$node_bin" ]; then
-    total="$(printf '%s' "$merged" | "$node_bin" -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{console.log(JSON.parse(d).users.length)}catch(e){console.log("?")}})')"
-  fi
+  total="$(printf '%s' "$merged" | "$node_bin" -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{console.log(JSON.parse(d).users.length)}catch(e){console.log("?")}})')"
   printf "新配置共 %s 台机器（原有 + 新增）。密钥已打码：\n\n" "$total"
   printf '%s\n' "$merged" \
-    | sed -E 's/"sk":"[^"]*"/"sk":"[已隐藏]"/g; s/"ak":"([^"]{6})[^"]{6,}(")/"ak":"\1****\2/g; s/"ak":"([^"]{6})[^"]*"/"ak":"\1****"/g'
+    | sed -E 's/"sk"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"/"sk":"[已隐藏]"/g; s/"ak"[[:space:]]*:[[:space:]]*"([^"\\]{6})([^"\\]|\\.)*"/"ak":"\1****"/g'
   printf "\n"
 
   if ! confirm_danger "确认写入？（要写入请输入 y）"; then
@@ -920,7 +1072,8 @@ run_add_account() {
 
   # ---- 7. 写入 ----
   local cfg_file=".config-payload.json"
-  printf '%s' "$merged" > "$cfg_file"
+  (umask 077; printf '%s' "$merged" > "$cfg_file")
+  chmod 600 "$cfg_file" 2>/dev/null || true
 
   # 演练模式：只展示不写入
   if [ -n "${CDT_GUARD_DRY_RUN:-}" ]; then
@@ -937,7 +1090,7 @@ run_add_account() {
     printf "在 Telegram 里点「${CYAN}账号汇总${RESET}」就能看到两个账号各自的用量了。\n"
     return 0
   else
-    err "写入失败。配置文件已留在 %s，方便重试。" "$cfg_file"
+    err "写入失败。配置文件已留在 ${cfg_file}，方便重试。"
     rm -f "$TEMP_JSON"
     return 1
   fi

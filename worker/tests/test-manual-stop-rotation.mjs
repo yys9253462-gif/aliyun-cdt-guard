@@ -152,8 +152,48 @@ console.log('--- 5. 能一轮查完时不留轮转起点 ---');
   await common.saveConfig(env, { telegram: { chat_id: '1' }, users: [makeUser(1), makeUser(2)] });
   const r = await guard.runInspection(env, { force: true });
   const state = await common.loadState(env);
+  check('已导出轮转起点键名常量（防止测试查 undefined 假通过）',
+    typeof guard.INSPECTION_CURSOR_KEY === 'string' && guard.INSPECTION_CURSOR_KEY === 'inspection_cursor',
+    String(guard.INSPECTION_CURSOR_KEY));
   check('两台都查完', r.checked === 2 && !r.partial, JSON.stringify(r));
-  check('state 里没有残留轮转起点', state[guard.INSPECTION_CURSOR_KEY] === undefined);
+  check('state 里没有残留轮转起点', state[guard.INSPECTION_CURSOR_KEY] === undefined,
+    JSON.stringify(state));
+}
+
+console.log('--- 6. 单机巡检中途耗尽预算：不记故障计数、游标不跳过该机 ---');
+{
+  const env = { CDT_GUARD_KV: new FakeKV(), TELEGRAM_BOT_TOKEN: 'T' };
+  const users = [makeUser(1, 'LTAI-FAKE-B1-TEST-ONLY'), makeUser(2, 'LTAI-FAKE-B2-TEST-ONLY')];
+  await common.saveConfig(env, { telegram: { chat_id: '1' }, users });
+  instanceStatus = 'Running';
+
+  // 让第 1 台（需查流量 + 状态 + 余额/账单）查完，第 2 台在查流量前或中途撞到预算上限
+  const orig = globalThis.fetch;
+  let cdtHits = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const body = decodeURIComponent(String(init.body || ''));
+    const action = (body.match(/(?:^|&)Action=([^&]+)/) || [])[1] || '';
+    if (action === 'ListCdtInternetTraffic') {
+      cdtHits += 1;
+      if (cdtHits === 2) {
+        // 第 2 台查完流量时故意把剩余预算耗尽，使接下来的 DescribeInstances 抛 BudgetExhaustedError
+        while (api.acquireSubrequest(1)) {}
+      }
+    }
+    return orig(url, init);
+  };
+  api.clearTrafficCache?.();
+  api.clearBalanceCache?.();
+  const r = await guard.runInspection(env, { force: true });
+  globalThis.fetch = orig;
+
+  const state = await common.loadState(env);
+  check('第 2 台巡检中途预算耗尽时标记 partial=true 且仅计 1 台已查完',
+    r.partial === true && r.checked === 1, JSON.stringify(r));
+  check('第 2 台不被误记 check_failures 巡检失败',
+    !(state['i-r2'] && state['i-r2'].check_failures > 0), JSON.stringify(state['i-r2']));
+  check('游标精准停在第 2 台（索引 1），下一轮优先补查',
+    state.inspection_cursor === 1, JSON.stringify(state.inspection_cursor));
 }
 
 globalThis.fetch = realFetch;

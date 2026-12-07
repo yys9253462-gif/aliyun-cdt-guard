@@ -12,6 +12,7 @@
 """
 import os
 import sys
+import unittest
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(BASE, 'src'))
@@ -31,6 +32,8 @@ def check(name, cond, detail=''):
 
 
 def main():
+    PASSED.clear()
+    FAILED.clear()
     print('=== 用例 1：非中国内地地域 → 免费额度 200GB ===')
     overseas = [
         ('ap-southeast-6', '菲律宾(马尼拉)'),
@@ -92,6 +95,13 @@ def main():
         return 1
     print('=== 免费额度判定测试全部通过 ===')
     return 0
+
+
+class TestFreeQuota(unittest.TestCase):
+    """接入 unittest discover 的入口，确保纯净离线环境全量单测覆盖本文件。"""
+
+    def test_免费额度与地域判断全套用例(self):
+        self.assertEqual(main(), 0, '免费额度判定存在失败用例：%r' % FAILED)
 
 
 if __name__ == '__main__':

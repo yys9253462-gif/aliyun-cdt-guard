@@ -15,7 +15,7 @@ function acquireSubrequest(cost = 1) {
   return true;
 }
 function percentEncode2(value) {
-  return encodeURIComponent(String(value)).replace(/\+/g, "%20").replace(/\*/g, "%2A").replace(/%7E/g, "~").replace(/'/g, "%27").replace(/\(/g, "%28").replace(/\)/g, "%29");
+  return encodeURIComponent(String(value)).replace(/\+/g, "%20").replace(/!/g, "%21").replace(/\*/g, "%2A").replace(/%7E/g, "~").replace(/'/g, "%27").replace(/\(/g, "%28").replace(/\)/g, "%29");
 }
 async function doRequest(options) {
   const {
@@ -183,7 +183,7 @@ function clearTrafficCache() {
 // 返回 { total, mainland, overseas }（GB）。同一个 AK+端点一轮只查一次；失败不缓存。
 async function getCdtTrafficPools(accessKeyId, accessKeySecret, endpoint = "") {
   const ep = String(endpoint || "").trim() || CDT_ENDPOINT;
-  const cacheKey = `${String(accessKeyId || "")}|${ep}`;
+  const cacheKey = `${String(accessKeyId || "").trim()}|${String(accessKeySecret || "").trim()}|${ep}`;
   const cache = requestContext().trafficCache || (requestContext().trafficCache = new Map());
   if (cache.has(cacheKey)) return cache.get(cacheKey);
   const r = await fetchCdtTrafficPools(accessKeyId, accessKeySecret, ep);
@@ -226,10 +226,15 @@ async function getInstanceDetail(accessKeyId, accessKeySecret, region, instanceI
       params: { RegionId: region, InstanceIds: JSON.stringify([instanceId]) }
     });
   } catch (error) {
-    return { status: "NotFound", ip: "无", spec: "无" };
+    throwIfCancelled();
+    return { status: "QueryFailed", ip: "无", spec: "无" };
   }
   const data = result && result.parsed;
-  const instances = data && data.Instances && data.Instances.Instance || [];
+  // 接口未返回合法响应体或返回了业务错误码（如凭据失效、权限不足）时，必须标为查询失败而非谎报不存在
+  if (!data || (data.Code && data.Code !== "Success")) {
+    return { status: "QueryFailed", ip: "无", spec: "无" };
+  }
+  const instances = data.Instances && data.Instances.Instance || [];
   if (!instances.length) {
     return { status: "NotFound", ip: "无", spec: "无" };
   }
@@ -260,7 +265,8 @@ async function listInstances(accessKeyId, accessKeySecret, region, retries = RET
     const data = unwrap(result, "列出实例");
     const list = data.Instances?.Instance || [];
     instances.push(...list.map((inst) => ({ instanceId: inst.InstanceId || "", instanceName: inst.InstanceName || "", status: inst.Status || "" })));
-    if (list.length < 100 || instances.length >= Number(data.TotalCount || 0)) return instances;
+    const totalCount = Number(data.TotalCount);
+    if (list.length < 100 || (Number.isFinite(totalCount) && totalCount > 0 && instances.length >= totalCount)) return instances;
   }
   throw new Error("实例分页超过上限，请分地域添加");
 }
@@ -311,7 +317,8 @@ async function stopInstance(accessKeyId, accessKeySecret, region, instanceId) {
   return true;
 }
 async function getAccountBalance(accessKeyId, accessKeySecret, region, billEndpoint = "") {
-  const cacheKey = JSON.stringify([accessKeyId, accessKeySecret, region, billEndpoint]);
+  // 余额属于账号级接口，与单台机器所在地域无关，缓存键不掺入地域以节省同账号跨地域子请求预算
+  const cacheKey = JSON.stringify([String(accessKeyId || "").trim(), String(accessKeySecret || "").trim(), String(billEndpoint || "").trim()]);
   if (cacheKey && balanceCacheByAk().has(cacheKey)) {
     return balanceCacheByAk().get(cacheKey);
   }
@@ -355,6 +362,10 @@ async function fetchAccountBalance(accessKeyId, accessKeySecret, region, billEnd
       }
       return { amount, currency: info.Currency || "" };
     } catch (error) {
+      throwIfCancelled();
+      if (error instanceof BudgetExhaustedError) {
+        throw error;
+      }
       continue;
     }
   }
@@ -369,11 +380,12 @@ function currentBillingCycle() {
 }
 async function getInstanceBill(accessKeyId, accessKeySecret, region, instanceId, billEndpoint = "") {
   const cycle = currentBillingCycle();
+  const primaryEndpoint = String(billEndpoint || "").trim() || "business.aliyuncs.com";
   try {
     const result = await requestWithRetry({
       accessKeyId,
       accessKeySecret,
-      endpoint: "business.aliyuncs.com",
+      endpoint: primaryEndpoint,
       action: "DescribeInstanceBill",
       version: BSS_VERSION,
       params: { BillingCycle: cycle, InstanceID: instanceId }
@@ -386,8 +398,12 @@ async function getInstanceBill(accessKeyId, accessKeySecret, region, instanceId,
       return { amount, currency, scope: "instance" };
     }
   } catch (error) {
+    throwIfCancelled();
+    if (error instanceof BudgetExhaustedError) {
+      throw error;
+    }
   }
-  const endpoint = billEndpoint || "business.ap-southeast-1.aliyuncs.com";
+  const endpoint = String(billEndpoint || "").trim() || "business.ap-southeast-1.aliyuncs.com";
   try {
     const result = await requestWithRetry({
       accessKeyId,
@@ -406,6 +422,10 @@ async function getInstanceBill(accessKeyId, accessKeySecret, region, instanceId,
     // 这是整个账号的账单（含 OSS 等其他产品），不是这台机器的，调用方要区分对待
     return { amount, currency, scope: "account" };
   } catch (error) {
+    throwIfCancelled();
+    if (error instanceof BudgetExhaustedError) {
+      throw error;
+    }
     return { amount: -1, currency: "", scope: "none" };
   }
 }

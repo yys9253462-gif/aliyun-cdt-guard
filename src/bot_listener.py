@@ -40,6 +40,7 @@
        但必须在 handle_plain_text 里翻译成动作，否则点了没反应。
     4. 只有白名单里的 Chat ID 才能操作，否则任何人知道 Bot 名字都能关你的机器。
 """
+import datetime
 import json
 import os
 import signal
@@ -53,6 +54,7 @@ import requests
 import common
 import aliyun_api
 import menu_labels as L
+from notifier import _split_message
 
 try:
     import fcntl
@@ -84,43 +86,59 @@ def _stop(_signum, _frame):
 # ============================================================================
 # Telegram 接口调用
 # ============================================================================
+def _scrub(text, token=''):
+    """脱敏日志文本，额外擦除当前电报机器人令牌。"""
+    cleaned = common.redact(text)
+    tok = str(token or '').strip()
+    if tok and len(tok) >= 4:
+        cleaned = cleaned.replace(tok, '[已隐藏]')
+    return cleaned
+
+
 def _api(token, method, payload=None, timeout=HTTP_TIMEOUT):
     """调用 Telegram Bot 接口。返回解析后的 JSON；失败返回 None。"""
     url = API_BASE % (token, method)
     try:
         resp = requests.post(url, json=payload or {}, timeout=timeout)
-        data = resp.json()
-        if not data.get('ok'):
-            LOG.warning('调用 %s 失败: %s', method, common.redact(resp.text))
+        try:
+            data = resp.json()
+        except ValueError:
+            LOG.warning('调用 %s 返回非 JSON（HTTP %s）: %s',
+                        method, resp.status_code, _scrub(resp.text, token))
+            return None
+        if not isinstance(data, dict) or not data.get('ok'):
+            LOG.warning('调用 %s 失败: %s', method, _scrub(resp.text, token))
             return None
         return data
-    except requests.exceptions.ConnectTimeout:
-        # 长轮询无消息时会正常超时，不算错误，静默返回
+    except requests.exceptions.ReadTimeout:
+        # 仅长轮询无消息时的读超时属于正常情况，其余接口读超时需留痕
+        if method != 'getUpdates':
+            LOG.warning('调用 %s 读取超时', method)
+        return None
+    except requests.exceptions.ConnectTimeout as error:
+        LOG.error('调用 %s 连接超时（网络受限或代理不可用）: %s',
+                  method, _scrub(error, token))
         return None
     except requests.exceptions.ProxyError as error:
-        LOG.error('无法连接 Telegram（代理不可用）: %s', common.redact(error))
+        LOG.error('无法连接 Telegram（代理不可用）: %s', _scrub(error, token))
         return None
     except Exception as error:
-        LOG.error('调用 %s 异常: %s', method, common.redact(error))
+        LOG.error('调用 %s 异常: %s', method, _scrub(error, token))
         return None
 
 
 def _markdown_safe(text):
     """粗判文本能否安全用 Markdown 解析，避免白白浪费一次请求。
 
-    为什么要做这个判断：
-        Telegram 的 Markdown 里 `*` `_` `[` 都是标记，
-        一旦**出现奇数个**（没配对），整条消息会被拒
-        （报 "can't parse entities"），我们只能降级纯文本重发。
-        虽然降级能兜住，但会白跑一次请求，还在日志里留下 WARNING 噪音。
-
-        这里只做**保守**判断：星号与反引号必须成偶数个才算安全。
-        宁可误判为不安全（退回纯文本，消息照样能发出去），
-        也不要误判为安全（那就直接报错重发了）。
+    Telegram 的 Markdown 里 `*` `_` `` ` `` `[` 都是标记，
+    任意一种未成对闭合都会触发 400 解析失败。这里做保守检查：
+    宁可误判为不安全退回纯文本，也不放过未闭合标记。
     """
     if not text:
         return True
     if text.count('*') % 2 != 0:
+        return False
+    if text.count('_') % 2 != 0:
         return False
     if text.count('`') % 2 != 0:
         return False
@@ -131,19 +149,25 @@ def _markdown_safe(text):
 
 
 def send_text(token, chat_id, text, keyboard=None):
-    """发送消息。keyboard 为内联键盘按钮定义（长在消息气泡里的那种）。"""
-    payload = {'chat_id': chat_id, 'text': text}
-    if _markdown_safe(text):
-        payload['parse_mode'] = 'Markdown'
-    if keyboard:
-        payload['reply_markup'] = {'inline_keyboard': keyboard}
-    result = _api(token, 'sendMessage', payload)
-    if result is None and 'parse_mode' in payload:
-        # 极少数漏网情况（例如正文里混进了未转义的特殊字符）
-        # 再降级为纯文本重发一次，确保消息一定发得出去
-        payload.pop('parse_mode', None)
+    """发送消息（超过 3900 字自动按行分片）。keyboard 仅附在最后一片上。"""
+    chunks = _split_message(text)
+    if not chunks:
+        return False
+    last_idx = len(chunks) - 1
+    for idx, chunk in enumerate(chunks):
+        payload = {'chat_id': chat_id, 'text': chunk}
+        if _markdown_safe(chunk):
+            payload['parse_mode'] = 'Markdown'
+        if keyboard and idx == last_idx:
+            payload['reply_markup'] = {'inline_keyboard': keyboard}
         result = _api(token, 'sendMessage', payload)
-    return result is not None
+        if result is None and 'parse_mode' in payload:
+            # 极少数漏网情况（例如正文里混进了未转义特殊字符）降级纯文本重发一次
+            payload.pop('parse_mode', None)
+            result = _api(token, 'sendMessage', payload)
+        if result is None:
+            return False
+    return True
 
 
 def send_menu(token, chat_id, text, rows, placeholder='点下面的按钮操作'):
@@ -241,7 +265,7 @@ def build_status(config):
     for user in users:
         name = common.sanitize(user.get('name') or user.get('instance_id'))
         if user.get('paused'):
-            lines.append('* %s\n  监控: 已暂停' % name)
+            lines.append('• %s\n  监控: 已暂停' % name)
             continue
         try:
             status = aliyun_api.get_instance_status(
@@ -249,8 +273,8 @@ def build_status(config):
                 (user.get('resgroup') or '').strip())
             status_cn = {'Running': '运行中', 'Stopped': '已停止'}.get(status, status or '未知')
         except Exception as error:
-            status_cn = '查询失败（%s）' % common.sanitize(error)
-        lines.append('* %s\n  状态: %s' % (name, status_cn))
+            status_cn = '查询失败（%s）' % common.sanitize(common.redact(error))
+        lines.append('• %s\n  状态: %s' % (name, status_cn))
     lines.append('')
     lines.append('时间: %s' % common.now_local().strftime('%Y-%m-%d %H:%M'))
     return '\n'.join(lines)
@@ -268,18 +292,23 @@ def build_traffic(config):
         region = user.get('region', '')
         limit = float(user.get('traffic_limit', 180))
         if user.get('paused'):
-            lines.append('* %s\n  监控: 已暂停' % name)
+            lines.append('• %s\n  监控: 已暂停' % name)
             continue
         try:
-            traffic = aliyun_api.get_cdt_traffic_gb(user['ak'], user['sk'], region)
+            cdt_ep = (user.get('cdt_endpoint') or '').strip()
+            if cdt_ep:
+                traffic = aliyun_api.get_cdt_traffic_gb(
+                    user['ak'], user['sk'], region, cdt_endpoint=cdt_ep)
+            else:
+                traffic = aliyun_api.get_cdt_traffic_gb(user['ak'], user['sk'], region)
         except Exception as error:
-            lines.append('* %s\n  查询失败: %s' % (name, common.sanitize(error)))
+            lines.append('• %s\n  查询失败: %s' % (name, common.sanitize(common.redact(error))))
             continue
 
         free_gb = aliyun_api.get_free_quota_gb(region)
         area = '非中国内地' if aliyun_api.is_overseas_region(region) else '中国内地'
         remain = free_gb - traffic
-        lines.append('* %s' % name)
+        lines.append('• %s' % name)
         lines.append('  已用: %.2f GB / 阈值 %.0f GB' % (traffic, limit))
         lines.append('  免费额度: %.0f GB（%s）' % (free_gb, area))
         if remain >= 0:
@@ -293,10 +322,7 @@ def build_traffic(config):
 def build_balance(config):
     """余额详情 —— 逐账号显示余额、本月账单、免费额度消耗。
 
-    为什么单独做一页而不是塞进总览：
-        余额和账单是「钱」的问题，跟流量是两回事（流量是「用量」）。
-        而且余额是按 **AK / 账号** 维度查的，同一个 AK 下的多台机器只需查一次。
-        本函数按 AK 去重，避免多台机器重复请求财务接口（那接口有频控）。
+    按访问密钥编号与账单端点去重查余额，避免多台机器重复请求财务接口。
     """
     users = config.get('users', [])
     if not users:
@@ -308,16 +334,18 @@ def build_balance(config):
         name = common.sanitize(user.get('name') or user.get('instance_id'))
         ak = (user.get('ak') or '').strip()
         region = user.get('region', '')
+        bill_ep = (user.get('bill_endpoint') or '').strip()
+        bal_key = (ak, bill_ep)
 
-        # 同一 AK 只查一次余额，多台机器复用结果
-        if ak not in seen:
+        # 同一 AK + 端点只查一次余额，多台机器复用结果
+        if bal_key not in seen:
             try:
-                seen[ak] = aliyun_api.get_account_balance(
-                    ak, user.get('sk', ''), region, user.get('bill_endpoint', ''))
+                seen[bal_key] = aliyun_api.get_account_balance(
+                    ak, user.get('sk', ''), region, bill_ep)
             except Exception as error:
                 LOG.warning('查询余额失败: %s', common.redact(error))
-                seen[ak] = (None, None)
-        amount, currency = seen[ak]
+                seen[bal_key] = (None, None)
+        amount, currency = seen[bal_key]
 
         symbol = {'CNY': '\u00a5', 'USD': '$'}.get(currency, user.get('currency', '$'))
         if amount is None:
@@ -327,7 +355,7 @@ def build_balance(config):
         else:
             balance_line = '%s%.2f' % (symbol, amount)
 
-        lines.append('* %s' % name)
+        lines.append('• %s' % name)
 
         # 余额警戒线：告诉你离告警还有多远
         limit = float(user.get('balance_limit', common.DEFAULT_BALANCE_LIMIT))
@@ -345,7 +373,7 @@ def build_balance(config):
         try:
             bill_amount, bill_currency = aliyun_api.get_instance_bill(
                 ak, user.get('sk', ''), region,
-                user.get('instance_id', ''), user.get('bill_endpoint', ''))
+                user.get('instance_id', ''), bill_ep)
         except Exception:
             bill_amount, bill_currency = None, None
         bill_symbol = {'CNY': '\u00a5', 'USD': '$'}.get(
@@ -361,7 +389,12 @@ def build_balance(config):
 
         # 免费额度消耗情况
         try:
-            traffic_gb = aliyun_api.get_cdt_traffic_gb(ak, user.get('sk', ''), region)
+            cdt_ep = (user.get('cdt_endpoint') or '').strip()
+            if cdt_ep:
+                traffic_gb = aliyun_api.get_cdt_traffic_gb(
+                    ak, user.get('sk', ''), region, cdt_endpoint=cdt_ep)
+            else:
+                traffic_gb = aliyun_api.get_cdt_traffic_gb(ak, user.get('sk', ''), region)
         except Exception:
             traffic_gb = -1
         free_gb = aliyun_api.get_free_quota_gb(region)
@@ -381,8 +414,8 @@ def build_balance(config):
 
 
 def _read_weekly_history():
-    """读取流量历史台账（由 guard.py 每轮巡检追加）。读不到返回空列表。"""
-    path = os.path.join(common.BASE_DIR, 'traffic_history.json')
+    """读取流量历史台账（统一从 common.HISTORY_FILE 读取）。读不到返回空列表。"""
+    path = common.HISTORY_FILE
     if not os.path.exists(path):
         return []
     try:
@@ -394,22 +427,16 @@ def _read_weekly_history():
 
 
 def build_weekly(config):
-    """流量周报 —— 最近 7 天的用量变化。
-
-    数据来源是 guard.py 每轮巡检写的流量台账（traffic_history.json）。
-    台账刚上线时是空的，所以这里会明确告诉你「还没攒够数据」，
-    而不是拿零去糊弄你 —— 那会让人误以为「一周一点流量都没用」。
-    """
+    """流量周报 —— 最近 7 天的用量变化。"""
     history = _read_weekly_history()
     users = config.get('users', [])
     if not users:
         return '当前没有配置任何机器。'
 
+    now = common.now_local()
+    start_dt = now - datetime.timedelta(days=7)
     lines = ['*流量周报（最近 7 天）*',
-             '统计区间: %s ~ %s' % (
-                 (common.now_local() - __import__('datetime').timedelta(days=7)
-                  ).strftime('%m-%d'),
-                 common.now_local().strftime('%m-%d')),
+             '统计区间: %s ~ %s' % (start_dt.strftime('%m-%d'), now.strftime('%m-%d')),
              '']
 
     if not history:
@@ -419,9 +446,7 @@ def build_weekly(config):
         lines.append('运行满 1 天后就会有完整曲线。请稍后再看。')
         return '\n'.join(lines)
 
-    # 按实例分组，取每台机器最近 7 天的记录
-    import datetime
-    cutoff = (common.now_local() - datetime.timedelta(days=7)).strftime('%Y-%m-%d')
+    cutoff = start_dt.strftime('%Y-%m-%d')
 
     for user in users:
         iid = user.get('instance_id', '')
@@ -430,7 +455,7 @@ def build_weekly(config):
                   if p.get('instance_id') == iid and str(p.get('date', '')) >= cutoff]
         points.sort(key=lambda p: (str(p.get('date', '')), str(p.get('time', ''))))
 
-        lines.append('* %s' % name)
+        lines.append('• %s' % name)
         if len(points) < 2:
             lines.append('  数据点不足，暂无法计算增量。')
             lines.append('')
@@ -450,10 +475,15 @@ def build_weekly(config):
                 lines.append('  免费额度占用: %.1f%%'
                              % (float(last.get('traffic_gb', 0)) / free_gb * 100))
 
-        # 每天的平均用量，让你判断趋势
-        days = max(len({p.get('date') for p in points}), 1)
+        # 按首尾快照的实际日期跨度计算增量日均（例如 10-01 到 10-03 跨越 2 天）
+        try:
+            d_first = datetime.datetime.strptime(str(first.get('date', '')), '%Y-%m-%d').date()
+            d_last = datetime.datetime.strptime(str(last.get('date', '')), '%Y-%m-%d').date()
+            span_days = max((d_last - d_first).days, 1)
+        except Exception:
+            span_days = max(len({p.get('date') for p in points}) - 1, 1)
         if used >= 0:
-            lines.append('  日均约: %.2f GB/天（覆盖 %d 天）' % (used / days, days))
+            lines.append('  日均约: %.2f GB/天（跨度 %d 天）' % (used / span_days, span_days))
         lines.append('')
 
     lines.append('提示: 周报数据来自本地台账，不含阿里云控制台的手工调整。')
@@ -467,12 +497,19 @@ def build_accounts(config):
 
 
 def toggle_pause(config, instance_id):
-    """暂停 / 恢复某台机器的监控。返回结果说明文本。"""
+    """暂停 / 恢复某台机器的监控。写盘失败时回滚内存状态，绝不谎报成功。"""
     user = _find_user(config, instance_id)
     if user is None:
         return '没找到这台机器。'
-    user['paused'] = not bool(user.get('paused'))
-    common.save_config(config)
+    prev = bool(user.get('paused'))
+    user['paused'] = not prev
+    try:
+        common.save_config(config)
+    except Exception as error:
+        user['paused'] = prev
+        safe_err = common.redact(error)
+        LOG.error('保存暂停配置失败: %s', safe_err)
+        return '切换监控状态失败（配置保存异常）：%s' % common.sanitize(safe_err)
     name = common.sanitize(user.get('name') or instance_id)
     state = '已暂停' if user['paused'] else '监控中'
     LOG.info('通过机器人切换监控状态: %s -> %s', instance_id, state)
@@ -488,14 +525,15 @@ def do_start(config, instance_id):
     try:
         aliyun_api.start_instance(user['ak'], user['sk'], user['region'], instance_id)
     except Exception as error:
-        LOG.error('机器人手动开机失败: %s', common.redact(error))
-        return '开机指令下发失败：%s' % common.sanitize(error)
+        safe_err = common.redact(error)
+        LOG.error('机器人手动开机失败: %s', safe_err)
+        return '开机指令下发失败：%s' % common.sanitize(safe_err)
     LOG.info('通过机器人手动开机: %s', instance_id)
     return '已向 %s 下发开机指令。\n注意：如果是抢占式实例且库存不足，可能开不起来。' % name
 
 
 def do_stop(config, instance_id):
-    """手动关机（不影响自动止损逻辑）。"""
+    """手动关机（不影响定时巡检配置）。"""
     user = _find_user(config, instance_id)
     if user is None:
         return '没找到这台机器。'
@@ -503,34 +541,41 @@ def do_stop(config, instance_id):
     try:
         aliyun_api.stop_instance(user['ak'], user['sk'], user['region'], instance_id)
     except Exception as error:
-        LOG.error('机器人手动关机失败: %s', common.redact(error))
-        return '关机指令下发失败：%s' % common.sanitize(error)
+        safe_err = common.redact(error)
+        LOG.error('机器人手动关机失败: %s', safe_err)
+        return '关机指令下发失败：%s' % common.sanitize(safe_err)
     LOG.info('通过机器人手动关机: %s', instance_id)
     return '已向 %s 下发关机指令。' % name
 
 
 def _find_user_by_name(config, name):
-    """按备注名查机器（按钮文字里存的是名字，不是实例 ID）。"""
+    """按展示名（备注名或无备注时的实例编号）精确查机器。
+
+    仅在名称因超过按钮字数上限（DEVICE_NAME_MAX）被截断时才允许安全前缀匹配，
+    严禁空名称命中或反向前缀命中导致张冠李戴。
+    """
     target = (name or '').strip()
     if not target:
         return None
-    for user in config.get('users', []):
-        if (user.get('name') or '').strip() == target:
+    users = config.get('users', [])
+    for user in users:
+        display = (user.get('name') or user.get('instance_id') or '').strip()
+        iid = (user.get('instance_id') or '').strip()
+        if target == display or (iid and target == iid):
             return user
-    # 名字被截断过时（按钮上只显示前 12 字），退化为前缀匹配
-    for user in config.get('users', []):
-        full = (user.get('name') or '').strip()
-        if full.startswith(target) or target.startswith(full):
-            return user
+    # 仅在按钮文字刚好被截断至 DEVICE_NAME_MAX 时才做正向截断前缀匹配
+    if len(target) == L.DEVICE_NAME_MAX:
+        for user in users:
+            display = (user.get('name') or user.get('instance_id') or '').strip()
+            if display and len(display) > L.DEVICE_NAME_MAX and display.startswith(target):
+                return user
     return None
 
 
 def do_batch_power(config, action):
     """批量开机 / 关机。返回结果说明文本。
 
-    action 取 'start' 或 'stop'。
-    跳过已暂停的机器 —— 你按过「暂停」就说明不想让脚本碰它，
-    批量操作也必须尊重这个意愿，否则暂停就形同虚设。
+    action 取 'start' 或 'stop'。跳过已暂停的机器。
     """
     users = config.get('users', [])
     if not users:
@@ -552,8 +597,9 @@ def do_batch_power(config, action):
                                          user['region'], user['instance_id'])
             ok_list.append(name)
         except Exception as error:
-            LOG.error('批量%s失败 [%s]: %s', verb, name, common.redact(error))
-            fail_list.append('%s（%s）' % (name, common.sanitize(error)))
+            safe_err = common.redact(error)
+            LOG.error('批量%s失败 [%s]: %s', verb, name, safe_err)
+            fail_list.append('%s（%s）' % (name, common.sanitize(safe_err)))
 
     lines = ['*批量%s完成*' % verb, '']
     if ok_list:
@@ -672,15 +718,14 @@ HELP_TEXT = """*CDT 流量守护 · 使用说明*
 /help    显示本条说明
 
 *关于「账号汇总」*
-免费额度是**按账号**算的，一个账号下多台机器共享一份额度。
+免费额度是*按账号*算的，一个账号下多台机器共享一份额度。
 所以「账号汇总」这一页比逐台看更准 ——
-它会把同一个 AccessKey 的机器合并计算，告诉你这个账号额度还剩多少。
+它会把同一个访问密钥编号的机器合并计算，按内地与非内地池分别告诉你额度还剩多少。
 
 *注意*
-· 界面文字不带任何英文，全部中文。
-· 「暂停」只是让脚本不再自动开关机，手动按钮仍然可用。
-· 自动止损（流量超标强制关机）由后台定时任务执行，不受这里影响。
-· 只有你（配置里的 Chat ID）能操作，别人发消息不会有任何反应。
+· 界面按钮全中文。
+· 「暂停监控」后，后台定时巡检会跳过该机器（不再自动开机，也不会自动超标关机止损），但机器人里的手动按钮仍然可用；恢复防护请记得点「恢复监控」。
+· 只有你（配置里的会话编号）能操作，别人发消息不会有任何反应。
 · 想收起底部菜单，点「收起菜单」。"""
 
 
@@ -689,8 +734,10 @@ HELP_TEXT = """*CDT 流量守护 · 使用说明*
 # ============================================================================
 def _authorized(config, chat_id):
     """校验来源是否是你本人。这是安全底线，绝不能省。"""
+    if chat_id is None:
+        return False
     allowed = str((config.get('telegram') or {}).get('chat_id', '')).strip()
-    return allowed and str(chat_id).strip() == allowed
+    return bool(allowed) and str(chat_id).strip() == allowed
 
 
 def send_main_menu(token, chat_id, config):
@@ -722,7 +769,11 @@ def send_device_actions(token, chat_id, user):
 
 def handle_command(config, token, chat_id, text):
     """处理 / 命令。"""
-    cmd = text.strip().split()[0].lower().lstrip('/')
+    parts = (text or '').strip().split()
+    if not parts:
+        send_main_menu(token, chat_id, config)
+        return
+    cmd = parts[0].lower().lstrip('/')
     # 去掉 @BotName 后缀（群聊里发命令会带）
     cmd = cmd.split('@')[0]
 
@@ -757,11 +808,12 @@ def _send_report(config, token, chat_id):
     try:
         content = report_module.build_report(config)
     except Exception as error:
-        LOG.error('生成报表失败: %s', common.redact(error))
+        safe_err = common.redact(error)
+        LOG.error('生成报表失败: %s', safe_err)
         send_text(token, chat_id,
                   '报表生成失败：%s\n'
                   '通常是因为某台机器的接口查不通，具体见 bot.log。'
-                  % common.sanitize(error))
+                  % common.sanitize(safe_err))
         return
     send_text(token, chat_id, content)
 
@@ -784,7 +836,7 @@ def _run_inspection(config, token, chat_id):
             common.save_state(state, LOG)
             after = json.dumps(state.get(user.get('instance_id', ''), {}), sort_keys=True)
             name = common.sanitize(user.get('name') or user.get('instance_id'))
-            results.append('* %s: %s' % (name, '有动作' if before != after else '无变化'))
+            results.append('• %s: %s' % (name, '有动作' if before != after else '无变化'))
     finally:
         if hasattr(lock, 'close'):
             lock.close()
@@ -854,6 +906,9 @@ def handle_plain_text(config, token, chat_id, text):
     if L.match_main(raw, L.LBL_BACK_MAIN):
         send_main_menu(token, chat_id, config)
         return
+    if L.match_main(raw, L.LBL_BACK_LIST):
+        send_device_list(token, chat_id, config)
+        return
     device_name = L.parse_device_button(raw)
     if device_name:
         user = _find_user_by_name(config, device_name)
@@ -861,19 +916,16 @@ def handle_plain_text(config, token, chat_id, text):
             send_text(token, chat_id, '没找到这台机器，可能在配置里被删掉了。')
             send_device_list(token, chat_id, config)
             return
-        # 记住选中的机器，三级菜单的按钮要靠它才知道作用于哪台
-        _CURRENT_DEVICE[chat_id] = (user.get('name') or user.get('instance_id') or '')
+        # 记住选中的机器唯一实例编号，三级菜单据此精确操作，避免同名/截断误判
+        _CURRENT_DEVICE[chat_id] = (user.get('instance_id') or '')
         send_device_actions(token, chat_id, user)
         return
 
     # ---- 三级菜单 ----
-    # 三级菜单的按钮要作用在「某台机器」上，而按钮文字本身不带机器名，
-    # 所以这里从会话状态里取「最近一次选中的机器」。
-    current = _find_user_by_name(config, _CURRENT_DEVICE.get(chat_id, ''))
+    # 三级菜单的按钮本身不带机器名，从会话状态取出唯一实例编号精确查找
+    selected_ref = _CURRENT_DEVICE.get(chat_id, '')
+    current = _find_user(config, selected_ref) or _find_user_by_name(config, selected_ref)
     if current is not None:
-        if L.match_main(raw, L.LBL_BACK_LIST):
-            send_device_list(token, chat_id, config)
-            return
         if L.match_main(raw, L.LBL_DEV_STATUS):
             name = common.sanitize(current.get('name') or current.get('instance_id'))
             try:
@@ -883,7 +935,7 @@ def handle_plain_text(config, token, chat_id, text):
                 status_cn = {'Running': '运行中', 'Stopped': '已停止'}.get(
                     status, status or '未知')
             except Exception as error:
-                status_cn = '查询失败（%s）' % common.sanitize(error)
+                status_cn = '查询失败（%s）' % common.sanitize(common.redact(error))
             send_text(token, chat_id, '*%s*\n状态: %s\n时间: %s'
                       % (name, status_cn, common.now_local().strftime('%H:%M:%S')))
             return
@@ -923,7 +975,8 @@ def handle_callback(config, token, callback):
     try:
         _dispatch_callback(config, token, callback)
     except Exception as error:
-        LOG.error('处理按钮点击出错: %s', common.redact(error))
+        safe_err = _scrub(error, token)
+        LOG.error('处理按钮点击出错: %s', safe_err)
         try:
             answer_callback(token, callback_id, '处理失败')
         except Exception:
@@ -934,7 +987,7 @@ def handle_callback(config, token, callback):
                           '这个操作执行失败：%s\n'
                           '机器人没有崩溃，其他功能仍可正常使用。\n'
                           '详细原因见机器上的 bot.log。'
-                          % common.sanitize(error))
+                          % common.sanitize(safe_err))
             except Exception:
                 pass
 
@@ -969,7 +1022,7 @@ def _dispatch_callback(config, token, callback):
                 (user.get('resgroup') or '').strip())
             status_cn = {'Running': '运行中', 'Stopped': '已停止'}.get(status, status or '未知')
         except Exception as error:
-            status_cn = '查询失败（%s）' % common.sanitize(error)
+            status_cn = '查询失败（%s）' % common.sanitize(common.redact(error))
         send_text(token, chat_id, '*%s*\n状态: %s\n时间: %s'
                   % (name, status_cn, common.now_local().strftime('%H:%M:%S')))
 
@@ -1032,6 +1085,9 @@ def handle_update(config, token, update):
         if not _authorized(config, chat_id):
             LOG.warning('忽略未授权消息，chat_id=%s', chat_id)
             return
+        # 非文本消息（贴纸、图片、进群系统事件等）静默忽略，避免回复「没听懂」刷屏
+        if not text.strip():
+            return
         if text.startswith('/'):
             handle_command(config, token, chat_id, text)
         else:
@@ -1052,7 +1108,10 @@ def acquire_lock():
     if fcntl is None:
         return True
     try:
-        handle = open(LOCK_FILE, 'w')
+        parent = os.path.dirname(os.path.abspath(LOCK_FILE))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        handle = open(LOCK_FILE, 'a+', encoding='utf-8')
     except OSError:
         return True
     try:
@@ -1061,6 +1120,23 @@ def acquire_lock():
         handle.close()
         return None
     return handle
+
+
+def drain_pending_updates(token):
+    """启动时清理历史积压消息，并返回下一条应拉取的起始偏移量（offset）。
+
+    电报接口约定：getUpdates(offset=-1) 只会清除倒数第 2 条之前的消息，
+    而保留最后 1 条未确认。必须把最后一条的 update_id + 1 作为初始 offset，
+    才能彻底避免重启时重放关机前的最后一条指令（例如「全部关机」）。
+    """
+    data = _api(token, 'getUpdates', {'offset': -1, 'timeout': 0}, timeout=20)
+    if not isinstance(data, dict):
+        return 0
+    updates = data.get('result') or []
+    if not updates:
+        return 0
+    last_id = max(int(item.get('update_id', 0)) for item in updates if isinstance(item, dict))
+    return last_id + 1 if last_id > 0 else 0
 
 
 def main():
@@ -1085,50 +1161,65 @@ def main():
     # 注册命令菜单（失败不影响主循环）
     register_commands(token)
 
-    # 清掉历史积压消息：如果机器人停了很久，重启后不该把旧消息重放一遍
+    # 清掉历史积压消息并推进 offset，避免重启重放最后一条旧消息
     LOG.info('正在清理历史消息...')
-    _api(token, 'getUpdates', {'offset': -1, 'timeout': 0}, timeout=20)
+    offset = drain_pending_updates(token)
 
     LOG.info('机器人已启动，开始接收消息（长轮询）')
 
-    offset = 0
     while _RUNNING:
         try:
             payload = {'offset': offset, 'timeout': POLL_TIMEOUT}
             url = API_BASE % (token, 'getUpdates')
             resp = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError:
+                LOG.warning('getUpdates 返回非 JSON（HTTP %s），5 秒后重试: %s',
+                            resp.status_code, _scrub(resp.text, token))
+                time.sleep(5)
+                continue
 
-            if not data.get('ok'):
+            if not isinstance(data, dict) or not data.get('ok'):
                 # 409 表示有另一个进程在轮询，或同时配了 Webhook
-                description = data.get('description', '')
+                description = data.get('description', '') if isinstance(data, dict) else ''
                 if 'Conflict' in description or 'webhook' in description.lower():
                     LOG.error('轮询冲突：%s。'
                               '可能原因：另一个机器人在跑，或这个 Bot 被设了 Webhook。',
-                              description)
+                              _scrub(description, token))
                     time.sleep(30)
                 else:
-                    LOG.warning('getUpdates 返回异常: %s', common.redact(resp.text))
+                    LOG.warning('getUpdates 返回异常: %s', _scrub(resp.text, token))
                     time.sleep(5)
                 continue
 
-            config = common.load_config(LOG)   # 每轮重读配置，改了配置无需重启
+            # 每轮尝试重读配置；若文件短暂语法错误则保留上一份有效配置，不杀崩常驻进程
+            try:
+                if os.path.exists(common.CONFIG_FILE):
+                    with open(common.CONFIG_FILE, 'r', encoding='utf-8') as fp:
+                        config = json.load(fp)
+            except Exception as cfg_err:
+                LOG.error('重读配置文件失败，暂沿用上次有效配置: %s', _scrub(cfg_err, token))
 
             for update in data.get('result', []):
                 offset = update.get('update_id', 0) + 1
                 try:
                     handle_update(config, token, update)
                 except Exception as error:
-                    LOG.error('处理消息出错: %s', common.redact(error))
+                    LOG.error('处理消息出错: %s', _scrub(error, token))
 
-        except requests.exceptions.ConnectTimeout:
-            # 正常：长轮询时间到了没消息
+        except requests.exceptions.ReadTimeout:
+            # 正常：长轮询等待时间到了仍无新消息
             continue
+        except requests.exceptions.ConnectTimeout as error:
+            # 无法建立到电报服务器的连接，必须记日志并退避，防止空转死循环
+            LOG.error('连接电报接口超时，10 秒后重试: %s', _scrub(error, token))
+            time.sleep(10)
         except requests.exceptions.ProxyError as error:
-            LOG.error('网络异常（代理不可用），30 秒后重试: %s', common.redact(error))
+            LOG.error('网络异常（代理不可用），30 秒后重试: %s', _scrub(error, token))
             time.sleep(30)
         except Exception as error:
-            LOG.error('主循环异常，5 秒后重试: %s', common.redact(error))
+            LOG.error('主循环异常，5 秒后重试: %s', _scrub(error, token))
             time.sleep(5)
 
     LOG.info('机器人已退出')

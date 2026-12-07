@@ -38,42 +38,59 @@
 
 # 探测当前 wrangler 是否需要显式 `--remote` 才能操作云端。
 # 输出："set" = 需要加；"" = 不需要。
-# 结论在进程内缓存（KV_REMOTE_PROBED），避免反复试跑。
+# 结论在当前进程内按实际可执行路径缓存（KV_REMOTE_PROBED / KV_REMOTE_CACHE_KEY），
+# 避免反复启动子进程，同时在未安装 wrangler 或切换 wrangler 时不会误用旧缓存。
 KV_REMOTE_FLAG=""
 KV_REMOTE_PROBED=""
+KV_REMOTE_CACHE_KEY=""
 
-kv_remote_flag() {
-  if [ "$KV_REMOTE_PROBED" = "1" ]; then
-    printf '%s' "$KV_REMOTE_FLAG"
-    return 0
-  fi
-  KV_REMOTE_PROBED="1"
-  KV_REMOTE_FLAG=""
-
-  # 需要一个「能跑 wrangler 的命令」。优先复用调用方已有的解析函数，
-  # 没有的话就自己找一遍（自包含，单独 source 本文件也能用）。
-  local WC=""
+# 查找可用的 wrangler 命令路径
+_kv_resolve_wrangler() {
   if declare -F kv_wrangler >/dev/null 2>&1; then
-    WC="$(kv_wrangler)"
+    kv_wrangler
   elif [ -x "node_modules/.bin/wrangler" ]; then
-    WC="node_modules/.bin/wrangler"
+    printf '%s' "node_modules/.bin/wrangler"
   elif [ -x "node_modules/.bin/wrangler.cmd" ]; then
-    WC="node_modules/.bin/wrangler.cmd"
+    printf '%s' "node_modules/.bin/wrangler.cmd"
   elif command -v wrangler >/dev/null 2>&1; then
-    WC="wrangler"
-  fi
-
-  if [ -z "$WC" ]; then
+    printf '%s' "wrangler"
+  else
     printf '%s' ""
+  fi
+}
+
+# 在当前 shell 中执行探测并写入缓存变量（不放进命令替换子 shell，确保缓存生效）
+_kv_probe_remote() {
+  local WC="${1:-}"
+  if [ -z "$WC" ]; then
+    WC="$(_kv_resolve_wrangler)"
+  fi
+  if [ -z "$WC" ]; then
+    # 尚未找到 wrangler 时绝不写入缓存，防止稍后安装完 wrangler 4.x 后漏加 --remote
+    KV_REMOTE_FLAG=""
     return 0
   fi
 
-  # 用 --help 探测（不产生网络请求、不读任何数据，最安全）
+  local resolved=""
+  resolved="$(command -v "$WC" 2>/dev/null || printf '%s' "$WC")"
+  if [ "$KV_REMOTE_PROBED" = "1" ] && [ "$KV_REMOTE_CACHE_KEY" = "$resolved" ]; then
+    return 0
+  fi
+
   local help_out=""
+  # 用 --help 探测（不产生网络请求、不读任何数据，最安全）
   help_out="$("$WC" kv key get --help 2>&1 || true)"
   if printf '%s' "$help_out" | grep -qE -- '--remote'; then
     KV_REMOTE_FLAG="set"
+  else
+    KV_REMOTE_FLAG=""
   fi
+  KV_REMOTE_PROBED="1"
+  KV_REMOTE_CACHE_KEY="$resolved"
+}
+
+kv_remote_flag() {
+  _kv_probe_remote "${1:-}"
   printf '%s' "$KV_REMOTE_FLAG"
 }
 
@@ -84,9 +101,17 @@ kv_remote_flag() {
 # 只给 **kv key *** 系列用（见文件头说明）。
 kv_run() {
   local WC="$1"; shift
-  local rf=""
-  rf="$(kv_remote_flag)"
-  if [ "$rf" = "set" ]; then
+  _kv_probe_remote "$WC"
+
+  # 调用方已经显式传了作用域参数时，不重复追加
+  local arg has_scope=0
+  for arg in "$@"; do
+    case "$arg" in
+      --remote|--local|--remote=*|--local=*) has_scope=1; break ;;
+    esac
+  done
+
+  if [ "$has_scope" -eq 0 ] && [ "$KV_REMOTE_FLAG" = "set" ]; then
     "$WC" "$@" --remote
   else
     "$WC" "$@"
@@ -97,16 +122,26 @@ kv_run() {
 # 用法：kvx kv key get config --binding CDT_GUARD_KV --text
 kvx() {
   local WC=""
-  if declare -F kv_wrangler >/dev/null 2>&1; then
-    WC="$(kv_wrangler)"
-  elif [ -x "node_modules/.bin/wrangler" ]; then
-    WC="node_modules/.bin/wrangler"
-  elif [ -x "node_modules/.bin/wrangler.cmd" ]; then
-    WC="node_modules/.bin/wrangler.cmd"
-  elif command -v wrangler >/dev/null 2>&1; then
-    WC="wrangler"
-  else
+  WC="$(_kv_resolve_wrangler)"
+  if [ -z "$WC" ]; then
     return 127
   fi
   kv_run "$WC" "$@"
+}
+
+# 严格确认云端 KV 中 config 键是否真的不存在（区分「真未配置」与「网络/鉴权/读取失败」）。
+# 仅当 `kv key list` 成功且 `src/check-config-key.mjs` 明确判定 MISSING 时返回 0；
+# 其他任何情况（列表失败、缺少工具、解析异常、键已存在）一律返回 1，绝不把读取失败谎报为不存在。
+kv_confirm_config_missing() {
+  local node_bin="${1:-}"
+  if [ -z "$node_bin" ]; then
+    node_bin="$(command -v node 2>/dev/null || true)"
+  fi
+  [ -n "$node_bin" ] || return 1
+  [ -f "src/check-config-key.mjs" ] || return 1
+
+  local keys="" status=""
+  keys="$(kvx kv key list --binding CDT_GUARD_KV 2>/dev/null)" || return 1
+  status="$(printf '%s' "$keys" | "$node_bin" src/check-config-key.mjs 2>/dev/null)" || return 1
+  [ "$status" = "MISSING" ]
 }

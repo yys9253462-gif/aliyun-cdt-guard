@@ -75,8 +75,10 @@ async function checkQuotaProgress(config, state, name, key, trafficGb, region, l
 async function checkMoney(user, config, state, name, key, logger) {
   // 余额和账单变化很慢，没必要每 5 分钟查一次（原来每台每天约 576 次财务接口调用）。
   // 改成每小时最多查一次，省下的子请求留给流量与开关机。
+  if (isSubrequestBudgetExhausted()) return;
   const record = state[key] || (state[key] = {});
-  if (nowSeconds() - Number(record.money_checked_at || 0) < MONEY_CHECK_INTERVAL) return;
+  const previousCheckedAt = record.money_checked_at;
+  if (nowSeconds() - Number(previousCheckedAt || 0) < MONEY_CHECK_INTERVAL) return;
   record.money_checked_at = nowSeconds();
   const balanceLimit = Number(user.balance_limit === void 0 ? DEFAULT_BALANCE_LIMIT : user.balance_limit);
   const billLimit = Number(user.bill_limit === void 0 ? DEFAULT_BILL_LIMIT : user.bill_limit);
@@ -93,6 +95,13 @@ async function checkMoney(user, config, state, name, key, logger) {
       amount = result.amount;
       currency = result.currency;
     } catch (error) {
+      throwIfCancelled();
+      if (error && error.name === "BudgetExhaustedError") {
+        // 预算耗尽导致的跳过不锁定 1 小时冷却，留待下轮有余力时再补查
+        if (previousCheckedAt === void 0) delete record.money_checked_at;
+        else record.money_checked_at = previousCheckedAt;
+        return;
+      }
       amount = null;
     }
     if (amount !== null && amount < balanceLimit) {
@@ -125,6 +134,12 @@ async function checkMoney(user, config, state, name, key, logger) {
       billAmount = result.scope === "account" ? null : result.amount;
       billCurrency = result.currency;
     } catch (error) {
+      throwIfCancelled();
+      if (error && error.name === "BudgetExhaustedError") {
+        if (previousCheckedAt === void 0) delete record.money_checked_at;
+        else record.money_checked_at = previousCheckedAt;
+        return;
+      }
       billAmount = null;
     }
     if (billAmount !== null && billAmount >= 0 && billAmount > billLimit) {
@@ -263,6 +278,8 @@ ${mins} 分钟前已经下发了关机指令，但实例仍然是「运行中」
     logger(`[${name}] 流量超标，实例处于中间态 ${status}，尝试关机`);
     try {
       await stopInstance(user.ak, user.sk, user.region, user.instance_id);
+      const record = state[key] || (state[key] = {});
+      if (!record.stop_sent_at) record.stop_sent_at = nowSeconds();
       logger(`[${name}] 中间态关机指令已下发`);
     } catch (error) {
       logger(`[${name}] 中间态暂不能关机（${redact(error.message)}），下一轮重试`);
@@ -475,7 +492,6 @@ async function checkOne(env, user, config, state, logger, collector) {
     }
     await trackStatusChange(config, state, name, key, status, logger, user);
     await checkQuotaProgress(config, state, name, key, trafficGb, region, logger, user);
-    await checkMoney(user, config, state, name, key, logger);
     if (collector) {
       collector.push({ instanceId, name, trafficGb });
     }
@@ -499,8 +515,14 @@ async function checkOne(env, user, config, state, logger, collector) {
     } else {
       await enforceStop(user, config, state, name, key, trafficGb, status, limitGb, logger);
     }
+    // 财务余额与账单检查放在核心开关机决策之后：确保子请求预算紧张时优先保命止损
+    await checkMoney(user, config, state, name, key, logger);
   } catch (error) {
     throwIfCancelled();
+    // 子请求预算耗尽属于单轮资源上限，不是单台机器故障，上抛给外层停止本轮并保留当前游标
+    if (error && error.name === "BudgetExhaustedError") {
+      throw error;
+    }
     await handleCheckFailure(state, config, name, key, error, logger);
   }
 }
@@ -634,7 +656,7 @@ async function runInspection(env, options = {}) {
     let checked = 0;
     let budgetHit = false;
     let timedOut = false;
-    const cursor = Math.max(0, Number(state.inspection_cursor) || 0) % users.length;
+    const cursor = Math.max(0, Number(state[INSPECTION_CURSOR_KEY]) || 0) % users.length;
     const ordered = users.slice(cursor).concat(users.slice(0, cursor));
     for (const user of ordered) {
       if (isSubrequestBudgetExhausted()) {
@@ -644,10 +666,25 @@ async function runInspection(env, options = {}) {
         );
         break;
       }
-      if (!await checkWithTimeout(env, user, config, state, logger, collector)) timedOut = true;
+      try {
+        if (!await checkWithTimeout(env, user, config, state, logger, collector)) timedOut = true;
+      } catch (error) {
+        if (error && error.name === "BudgetExhaustedError") {
+          budgetHit = true;
+          logger(
+            `子请求预算已用完（已检查 ${checked}/${users.length} 台），本轮提前收尾以免整个请求失败。剩下的机器会在下一轮巡检补上。`
+          );
+          break;
+        }
+        throw error;
+      }
       checked += 1;
     }
-    state.inspection_cursor = (cursor + checked) % users.length;
+    if (!budgetHit && !timedOut && checked >= users.length) {
+      delete state[INSPECTION_CURSOR_KEY];
+    } else {
+      state[INSPECTION_CURSOR_KEY] = (cursor + checked) % users.length;
+    }
     recordHeartbeat(state);
     await saveState(env, state);
     await appendTrafficHistoryBatch(env, collector);
@@ -661,7 +698,7 @@ async function runInspection(env, options = {}) {
     return { ok: false, error: String(error && error.message) };
   }
 }
-var MAX_START_FAILURES, RESOURCE_RETRY_COOLDOWN, CHECK_FAILURE_ALERT_THRESHOLD, CREDENTIAL_ALERT_COOLDOWN, USER_CHECK_TIMEOUT_MS, START_WAIT_TIMEOUT_MS, START_POLL_INTERVAL_MS, MANUAL_INSPECTION_LOCK, INSPECTION_LOCK_WINDOW, INSPECTION_HEALTH_KEY, INSPECTION_FAIL_ALERT_THRESHOLD, SURGE_SAMPLE_INTERVAL, SURGE_WINDOW_HOURS, SURGE_MIN_SPAN_HOURS, SURGE_MIN_RATE_GB_PER_HOUR, SURGE_LAG_HOURS, SURGE_COOLDOWN, HEARTBEAT_KEEP_HOURS, MONEY_CHECK_INTERVAL;
+var MAX_START_FAILURES, RESOURCE_RETRY_COOLDOWN, CHECK_FAILURE_ALERT_THRESHOLD, CREDENTIAL_ALERT_COOLDOWN, USER_CHECK_TIMEOUT_MS, START_WAIT_TIMEOUT_MS, START_POLL_INTERVAL_MS, MANUAL_INSPECTION_LOCK, INSPECTION_LOCK_WINDOW, INSPECTION_CURSOR_KEY, INSPECTION_HEALTH_KEY, INSPECTION_FAIL_ALERT_THRESHOLD, SURGE_SAMPLE_INTERVAL, SURGE_WINDOW_HOURS, SURGE_MIN_SPAN_HOURS, SURGE_MIN_RATE_GB_PER_HOUR, SURGE_LAG_HOURS, SURGE_COOLDOWN, HEARTBEAT_KEEP_HOURS, MONEY_CHECK_INTERVAL;
 MAX_START_FAILURES = 3;
 RESOURCE_RETRY_COOLDOWN = 1800;
 CHECK_FAILURE_ALERT_THRESHOLD = 3;
@@ -671,6 +708,7 @@ START_WAIT_TIMEOUT_MS = 9e4;
 START_POLL_INTERVAL_MS = 8e3;
 MANUAL_INSPECTION_LOCK = "manual_inspection_lock";
 INSPECTION_LOCK_WINDOW = 180;
+INSPECTION_CURSOR_KEY = "inspection_cursor";
 INSPECTION_HEALTH_KEY = "inspection_health";
 INSPECTION_FAIL_ALERT_THRESHOLD = 3;
 SURGE_SAMPLE_INTERVAL = 1800;
@@ -682,4 +720,4 @@ SURGE_COOLDOWN = 10800;
 HEARTBEAT_KEEP_HOURS = 26;
 MONEY_CHECK_INTERVAL = 3600;
 
-export { poolEventKey, MONEY_CHECK_INTERVAL, confirmStart, SURGE_LAG_HOURS, SURGE_MIN_RATE_GB_PER_HOUR, checkSurge, heartbeatSummary, hourBucket, pingHeartbeat, recordHeartbeat, trackTrafficRate, INSPECTION_FAIL_ALERT_THRESHOLD, INSPECTION_HEALTH_KEY, clearInspectionHealth, remindPausedOverLimit, reportInspectionFailure, CHECK_FAILURE_ALERT_THRESHOLD, CREDENTIAL_ALERT_COOLDOWN, INSPECTION_LOCK_WINDOW, MANUAL_INSPECTION_LOCK, MAX_START_FAILURES, RESOURCE_RETRY_COOLDOWN, START_POLL_INTERVAL_MS, START_WAIT_TIMEOUT_MS, USER_CHECK_TIMEOUT_MS, checkMoney, checkOne, checkQuotaProgress, checkWithTimeout, enforceStop, handleCheckFailure, makeLogger, parseTrafficLimit, runInspection, trackStatusChange, tryStart };
+export { INSPECTION_CURSOR_KEY, poolEventKey, MONEY_CHECK_INTERVAL, confirmStart, SURGE_LAG_HOURS, SURGE_MIN_RATE_GB_PER_HOUR, checkSurge, heartbeatSummary, hourBucket, pingHeartbeat, recordHeartbeat, trackTrafficRate, INSPECTION_FAIL_ALERT_THRESHOLD, INSPECTION_HEALTH_KEY, clearInspectionHealth, remindPausedOverLimit, reportInspectionFailure, CHECK_FAILURE_ALERT_THRESHOLD, CREDENTIAL_ALERT_COOLDOWN, INSPECTION_LOCK_WINDOW, MANUAL_INSPECTION_LOCK, MAX_START_FAILURES, RESOURCE_RETRY_COOLDOWN, START_POLL_INTERVAL_MS, START_WAIT_TIMEOUT_MS, USER_CHECK_TIMEOUT_MS, checkMoney, checkOne, checkQuotaProgress, checkWithTimeout, enforceStop, handleCheckFailure, makeLogger, parseTrafficLimit, runInspection, trackStatusChange, tryStart };

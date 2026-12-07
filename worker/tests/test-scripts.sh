@@ -25,7 +25,7 @@ pass() { printf '  \033[32m[通过]\033[0m %s\n' "$1"; PASS=$((PASS + 1)); }
 fail() { printf '  \033[31m[失败]\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 group() { printf '\n--- %s ---\n' "$1"; }
 
-ALL_SCRIPTS="menu.sh deploy.sh configure.sh lib-ui.sh lib-preflight.sh"
+ALL_SCRIPTS="menu.sh deploy.sh configure.sh lib-ui.sh lib-preflight.sh lib-kv.sh diagnose-config.sh"
 
 # ---------------------------------------------------------------------------
 # 离线检查不得访问作者已登录的 Cloudflare 账号。
@@ -42,7 +42,7 @@ MOCK
 chmod +x "$TEST_TOOLS/wrangler"
 export PATH="$TEST_TOOLS:$PATH"
 
-group "1. 语法检查（全部 5 个脚本）"
+group "1. 语法检查（全部 7 个脚本）"
 # ---------------------------------------------------------------------------
 for f in $ALL_SCRIPTS; do
   if bash -n "$f" 2>/dev/null; then
@@ -365,18 +365,25 @@ group "14. Windows 双击垫片 启动.bat 的硬性要求"
 if [ -f "启动.bat" ]; then
   pass "启动.bat 存在"
 
-  # 必须 CRLF —— LF 会让 cmd.exe 把 rem 注释当命令执行（实测满屏报错）
-  if grep -qU $'\r' 启动.bat 2>/dev/null; then
-    pass "启动.bat 含 CRLF 换行"
+  # 必须严格 CRLF 且无裸 LF（用 Node 逐字节核查，跨 Linux/macOS/Windows 均精准可靠）
+  if node -e 'const b=require("fs").readFileSync("启动.bat");const bare=b.includes(10)&&b.toString("latin1").replace(/\r\n/g,"").includes("\n");process.exit(b.includes(13)&&!bare?0:1);'; then
+    pass "启动.bat 严格 CRLF 换行（无裸 LF）"
   else
-    fail "启动.bat 是 LF 换行 —— 双击会满屏「不是内部或外部命令」"
+    fail "启动.bat 含裸 LF 换行 —— 双击会满屏「不是内部或外部命令」"
   fi
 
   # 必须纯 ASCII —— cmd.exe 按 GBK 解码，非 ASCII 会乱码并被当命令执行
-  if LC_ALL=C grep -qP '[\x80-\xFF]' 启动.bat 2>/dev/null; then
-    fail "启动.bat 含非 ASCII 字节 —— 会乱码"
-  else
+  if node -e 'const b=require("fs").readFileSync("启动.bat");process.exit(b.some(x=>x>127)?1:0);'; then
     pass "启动.bat 是纯 ASCII"
+  else
+    fail "启动.bat 含非 ASCII 字节 —— 会乱码"
+  fi
+
+  # 诊断监控配置.bat 同样必须纯 ASCII + 严格 CRLF
+  if [ -f "诊断监控配置.bat" ] && node -e 'const b=require("fs").readFileSync("诊断监控配置.bat");const bare=b.toString("latin1").replace(/\r\n/g,"").includes("\n");process.exit(b.includes(13)&&!bare&&!b.some(x=>x>127)?0:1);'; then
+    pass "诊断监控配置.bat 严格纯 ASCII + CRLF"
+  else
+    fail "诊断监控配置.bat 缺失或编码/行尾不合规"
   fi
 
   # 不能写死中文文件名（.bat 里写中文路径会因 GBK 解码而匹配不到）
@@ -779,6 +786,275 @@ if awk '/^config_stats\(\)/,/^\}/' menu.sh | grep -qF 'kvx kv key get'; then
   pass "config_stats 走 kvx（4.x 下也能读到云端配置）"
 else
   fail "config_stats 没走兼容层 —— 正是这个函数导致「已配置却显示没配」"
+fi
+
+# ---------------------------------------------------------------------------
+group "21. 行为级回归：防谎报/防覆盖/脱敏/缓存/打包一致性（全离线模拟桩）"
+# ---------------------------------------------------------------------------
+# 21a. config_stats 三态真实行为验证（绝不把读取失败谎报成 EMPTY）
+_s21_err="$(bash -c '
+  cd "$1" || exit 1
+  . ./lib-ui.sh
+  . ./lib-kv.sh
+  . ./lib-preflight.sh
+  eval "$(awk "/^config_stats\(\)/,/^\}/" menu.sh)"
+  kvx() { return 1; }
+  config_stats
+' _ "$DIR")"
+if [ "$_s21_err" = "ERR" ]; then
+  pass "config_stats 在 KV 读取失败且无法确认缺失时返回 ERR（绝不谎报 EMPTY）"
+else
+  fail "config_stats 在 KV 读取失败时返回了「$_s21_err」而非 ERR"
+fi
+
+_s21_empty="$(bash -c '
+  cd "$1" || exit 1
+  . ./lib-ui.sh
+  . ./lib-kv.sh
+  . ./lib-preflight.sh
+  eval "$(awk "/^config_stats\(\)/,/^\}/" menu.sh)"
+  kvx() {
+    case "$*" in
+      *"kv key get"*) return 1 ;;
+      *"kv key list"*) printf "[]" ; return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  config_stats
+' _ "$DIR")"
+if [ "$_s21_empty" = "EMPTY" ]; then
+  pass "config_stats 仅在 kv key list 确认 MISSING 时返回 EMPTY"
+else
+  fail "config_stats 确认键缺失时期望 EMPTY，实际得到「$_s21_empty」"
+fi
+
+_s21_ok="$(bash -c '
+  cd "$1" || exit 1
+  . ./lib-ui.sh
+  . ./lib-kv.sh
+  . ./lib-preflight.sh
+  eval "$(awk "/^config_stats\(\)/,/^\}/" menu.sh)"
+  kvx() {
+    printf "{\n  \"users\": [\n    {\"ak\":\"LTAI-FAKE-0001\"},\n    {\"ak\":\"LTAI-FAKE-0002\"}\n  ]\n}\n"
+    return 0
+  }
+  config_stats
+' _ "$DIR")"
+if [ "$_s21_ok" = "OK 2 2" ]; then
+  pass "config_stats 正确解析多行格式化 JSON（返回 OK 2 2）"
+else
+  fail "config_stats 多行 JSON 解析失败，实际得到「$_s21_ok」"
+fi
+
+# 21b. run_add_account 遇读取失败必须中止，绝不将现有机器清空覆盖
+_s21_add_rc=0
+_s21_add_out="$(bash -c '
+  cd "$1" || exit 1
+  . ./configure.sh
+  ensure_wrangler() { return 0; }
+  kvx() { echo "simulated network error" >&2; return 1; }
+  run_add_account < /dev/null
+' _ "$DIR" 2>&1)" || _s21_add_rc=$?
+if [ "$_s21_add_rc" -ne 0 ] && printf '%s' "$_s21_add_out" | grep -qF '绝不覆盖'; then
+  pass "run_add_account 读取现有配置失败时立即中止，拒绝覆盖原有配置"
+else
+  fail "run_add_account 读取失败未安全中止（rc=$_s21_add_rc）"
+fi
+
+# 21c. configure.sh 地域归属与校验回归：cn-hongkong 为非中国内地 200GB，check_chat_id 拒前导 0
+_s21_hk_out="$(bash -c '
+  cd "$1" || exit 1
+  . ./configure.sh
+  TEMP_JSON="$(mktemp)"
+  trap "rm -f \"\$TEMP_JSON\"" EXIT
+  printf "香港测试机\ni-faketest0000111111\ncn-hongkong\n180\n" | ask_one_machine 1 "LTAI-FAKE-0000-TEST" "FAKE-SK-0000-TEST"
+' _ "$DIR" 2>&1)"
+if printf '%s' "$_s21_hk_out" | grep -qF '非中国内地' && printf '%s' "$_s21_hk_out" | grep -qF '200GB'; then
+  pass "cn-hongkong 正确识别为非中国内地 200GB 免费额度池"
+else
+  fail "cn-hongkong 地域额度识别错误：$(printf '%s' "$_s21_hk_out" | tail -4)"
+fi
+
+if bash -c 'cd "$1" && . ./configure.sh && ! check_chat_id "00001" >/dev/null 2>&1 && check_chat_id "12345" >/dev/null 2>&1' _ "$DIR"; then
+  pass "check_chat_id 拒绝前导 0（00001）并放行合法正整数（12345）"
+else
+  fail "check_chat_id 前导 0 校验不符合约定"
+fi
+
+if grep -nE 'err[[:space:]]+"[^"]*%s' configure.sh >/dev/null 2>&1; then
+  fail "configure.sh 仍存在 err 传 %s 格式化丢参缺陷"
+else
+  pass "configure.sh 无 err 格式化占位符丢参缺陷"
+fi
+
+# 21d. lib-kv.sh 缓存真实生效且不重复追加 --remote
+_s21_kv_res="$(bash -c '
+  cd "$1" || exit 1
+  . ./lib-kv.sh
+  tmpd="$(mktemp -d)"
+  trap "rm -rf \"\$tmpd\"" EXIT
+  cat > "$tmpd/mock-w" <<MOCKW
+#!/usr/bin/env bash
+if [ "\$*" = "kv key get --help" ]; then
+  echo x >> "$tmpd/help.cnt"
+  echo "  --remote  Interact with remote storage"
+  exit 0
+fi
+printf "%s\n" "\$*" >> "$tmpd/calls.log"
+MOCKW
+  chmod +x "$tmpd/mock-w"
+  kv_run "$tmpd/mock-w" kv key get config --binding X --text
+  kv_run "$tmpd/mock-w" kv key get config --binding X --text
+  kv_run "$tmpd/mock-w" kv key get config --binding X --remote
+  hcnt="$(wc -l < "$tmpd/help.cnt" | tr -d " ")"
+  dup="$(grep -c -- "--remote.*--remote" "$tmpd/calls.log" || true)"
+  r1="$(sed -n "1p" "$tmpd/calls.log")"
+  printf "%s|%s|%s" "$hcnt" "$dup" "$r1"
+' _ "$DIR")"
+case "$_s21_kv_res" in
+  "1|0|"*--remote*)
+    pass "lib-kv.sh 进程内缓存仅探测 --help 1 次，且绝不重复追加 --remote"
+    ;;
+  *)
+    fail "lib-kv.sh 缓存或 --remote 拼接异常（实际：$_s21_kv_res）"
+    ;;
+esac
+
+# 21e. diagnose-config.sh 输出脱敏保护（绝不明文泄漏 sk）
+_s21_diag_out="$(bash -c '
+  cd "$1" || exit 1
+  tmpd="$(mktemp -d)"
+  trap "rm -rf \"\$tmpd\"" EXIT
+  cat > "$tmpd/wrangler" <<MOCKW
+#!/usr/bin/env bash
+case "\$*" in
+  *"--help"*) echo "--remote"; exit 0 ;;
+  *"--version"*) echo "4.130.0"; exit 0 ;;
+  *"kv key get"*)
+    printf "{\"telegram\":{\"chat_id\":\"123456\",\"bot_token\":\"123456789:AAHfake_bot_token_0000000000000000\"},\"users\":[{\"name\":\"hk\",\"ak\":\"LTAI5tFAKE0000TEST0001\",\"sk\":\"SUPER_SECRET_FAKE_SK_VALUE_999\"}]}\n"
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+MOCKW
+  chmod +x "$tmpd/wrangler"
+  PATH="$tmpd:$PATH" bash diagnose-config.sh < /dev/null 2>&1
+' _ "$DIR")"
+if ! printf '%s' "$_s21_diag_out" | grep -qF 'SUPER_SECRET_FAKE_SK_VALUE_999' \
+   && ! printf '%s' "$_s21_diag_out" | grep -qF 'AAHfake_bot_token_0000000000000000' \
+   && printf '%s' "$_s21_diag_out" | grep -qF '[已隐藏]'; then
+  pass "diagnose-config.sh 自动隐藏 sk 与 bot_token，防止截图泄露密钥"
+else
+  fail "diagnose-config.sh 输出存在明文密钥泄露风险"
+fi
+
+# 21f. ensure_kv_id 在无 Python 环境自动回退 Node 写回 KV id 且不损坏 CRLF
+_s21_nopy_res="$(bash -c '
+  cd "$1" || exit 1
+  tmpd="$(mktemp -d)"
+  trap "rm -rf \"\$tmpd\"" EXIT
+  cp lib-ui.sh lib-kv.sh lib-preflight.sh "$tmpd/"
+  printf "name = \"cdt-guard\"\r\n[[kv_namespaces]]\r\nbinding = \"CDT_GUARD_KV\"\r\nid = \"\"\r\n" > "$tmpd/wrangler.toml"
+  mkdir -p "$tmpd/fakebin"
+  cat > "$tmpd/fakebin/wrangler" <<MOCKW
+#!/usr/bin/env bash
+case "\$*" in
+  *"kv namespace list"*) printf "[{\"id\":\"0123456789abcdef0123456789abcdef\",\"title\":\"CDT_GUARD_KV\"}]\n"; exit 0 ;;
+  *) exit 0 ;;
+esac
+MOCKW
+  chmod +x "$tmpd/fakebin/wrangler"
+  cat > "$tmpd/fakebin/python3" <<MOCKP
+#!/usr/bin/env bash
+exit 127
+MOCKP
+  chmod +x "$tmpd/fakebin/python3"
+  node_dir="$(dirname "$(command -v node)")"
+  cd "$tmpd" || exit 1
+  . ./lib-ui.sh
+  . ./lib-kv.sh
+  . ./lib-preflight.sh
+  # 屏蔽 python/python3，仅保留 node 与基础工具验证回退路径
+  ln -sf "$node_dir/node" "$tmpd/fakebin/node" 2>/dev/null || true
+  command() {
+    if [ "$1" = "-v" ] && { [ "$2" = "python3" ] || [ "$2" = "python" ]; }; then
+      return 1
+    fi
+    builtin command "$@"
+  }
+  PATH="$tmpd/fakebin:$PATH" ensure_kv_id quiet
+  rc=$?
+  has_id="$(grep -c "0123456789abcdef0123456789abcdef" wrangler.toml || true)"
+  crlf_ok="$(node -e "const b=require(\"fs\").readFileSync(\"wrangler.toml\");process.stdout.write(b.includes(13)?\"1\":\"0\")")"
+  printf "%s|%s|%s" "$rc" "$has_id" "$crlf_ok"
+' _ "$DIR")"
+if [ "$_s21_nopy_res" = "0|1|1" ]; then
+  pass "ensure_kv_id 在无 Python 时回退 Node 成功写回 KV id 且保住 CRLF 行尾"
+else
+  fail "ensure_kv_id 无 Python 回退失败（实际：$_s21_nopy_res）"
+fi
+
+# 21g. 打包器一致性、权限位与防私有文件外泄回归（仅开发仓含 tools/ 时运行）
+if [ -f "tools/pack_release.py" ] && [ -f "tools/pack_share.py" ]; then
+  _py="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+  if [ -n "$_py" ]; then
+    if "$_py" - "$DIR" <<'PYCHECK'
+import os, shutil, subprocess, sys, tarfile, tempfile, zipfile
+
+worker_dir = sys.argv[1]
+py = sys.executable
+tmp = tempfile.mkdtemp(prefix="cdt-pack-check-")
+try:
+    tar_path = os.path.join(tmp, "release.tar.gz")
+    zip_path = os.path.join(tmp, "share.zip")
+    r1 = subprocess.run([py, os.path.join(worker_dir, "tools", "pack_release.py"), tar_path], capture_output=True)
+    assert r1.returncode == 0, f"pack_release 失败: {r1.stdout} {r1.stderr}"
+    r2 = subprocess.run([py, os.path.join(worker_dir, "tools", "pack_share.py"), zip_path], capture_output=True)
+    assert r2.returncode == 0, f"pack_share 失败: {r2.stdout} {r2.stderr}"
+
+    with tarfile.open(tar_path) as tf:
+        tar_files = sorted(m.name for m in tf.getmembers() if m.isfile())
+        for m in tf.getmembers():
+            if m.isfile() and m.name.endswith(".sh"):
+                assert (m.mode & 0o111) != 0, f"tar 缺少可执行位: {m.name}"
+                assert b"\r" not in tf.extractfile(m).read(), f"tar 含 CR: {m.name}"
+
+    with zipfile.ZipFile(zip_path) as zf:
+        zip_files = sorted(zf.namelist())
+        for name in zip_files:
+            assert "/tools/" not in name, f"分享包泄露了 tools 文件: {name}"
+            if name.endswith(".sh"):
+                mode = (zf.getinfo(name).external_attr >> 16) & 0o777
+                assert (mode & 0o111) != 0, f"zip 缺少可执行位: {name}"
+                assert b"\r" not in zf.read(name), f"zip 含 CR: {name}"
+
+    assert tar_files == zip_files, f"打包清单不一致: {set(tar_files) ^ set(zip_files)}"
+    for must in [
+        "cdt-guard-worker/diagnose-config.sh",
+        "cdt-guard-worker/诊断监控配置.bat",
+        "cdt-guard-worker/docs/ram-policy-ecs-minimal.json",
+    ]:
+        assert must in tar_files, f"漏打关键文件: {must}"
+
+    sha_file = zip_path + ".sha256"
+    with open(sha_file, "rb") as fh:
+        assert b"\r" not in fh.read(), ".sha256 文件含 CR"
+
+    # 解压交付包验证包内测试未被脱敏破坏
+    ext_dir = os.path.join(tmp, "extracted")
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(ext_dir)
+    pkg_root = os.path.join(ext_dir, "cdt-guard-worker")
+    r3 = subprocess.run(["node", os.path.join(pkg_root, "tests", "test-worker-account.mjs")], capture_output=True)
+    assert r3.returncode == 0, f"解压交付包后 test-worker-account.mjs 失败: {r3.stdout} {r3.stderr}"
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+PYCHECK
+    then
+      pass "pack_release.py 与 pack_share.py 清单一致、无 tools 外泄、权限/行尾合规且交付包内测试通过"
+    else
+      fail "pack_release.py / pack_share.py 打包一致性或交付包自检失败"
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------------------

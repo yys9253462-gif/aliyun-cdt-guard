@@ -46,62 +46,120 @@ def _money(amount, currency, default_symbol='$'):
     return '%s%.2f' % (symbol, amount)
 
 
+_STATUS_CN = {
+    'Running': '运行中',
+    'Stopped': '已停止',
+    'Starting': '启动中',
+    'Stopping': '停止中',
+    'NotFound': '未找到实例',
+    'QueryFailed': '查询失败',
+    'Unknown': '未知',
+}
+
+
+def _query_traffic_cached(ak, sk, region, cdt_endpoint, traffic_cache):
+    """查询指定地域所属额度池流量，同账号复用分池缓存，减少重复请求。"""
+    default_gb = getattr(aliyun_api, '_DEFAULT_GET_CDT_TRAFFIC_GB', None)
+    default_pools = getattr(aliyun_api, '_DEFAULT_GET_CDT_TRAFFIC_POOLS', None)
+    if (default_gb is not None
+            and aliyun_api.get_cdt_traffic_gb is not default_gb
+            and aliyun_api.get_cdt_traffic_pools is default_pools):
+        if cdt_endpoint:
+            return aliyun_api.get_cdt_traffic_gb(ak, sk, region, cdt_endpoint=cdt_endpoint)
+        return aliyun_api.get_cdt_traffic_gb(ak, sk, region)
+
+    cache_key = (ak, cdt_endpoint)
+    if cache_key not in traffic_cache:
+        traffic_cache[cache_key] = aliyun_api.get_cdt_traffic_pools(
+            ak, sk, cdt_endpoint=cdt_endpoint)
+    pools = traffic_cache[cache_key]
+    return pools['overseas'] if aliyun_api.is_overseas_region(region) else pools['mainland']
+
+
 def build_report(config):
     users = config.get('users', [])
     lines = ['[阿里云 CDT 流量守护 - 每日报表]', '日期: %s' % common.now_local().strftime('%Y-%m-%d'), '']
 
+    if not users:
+        lines.append('当前没有配置任何机器。')
+        return '\n'.join(lines)
+
     balance_cache = {}
+    traffic_cache = {}
 
     for user in users:
-        name = (user.get('name') or '').strip() or user.get('instance_id', 'Unknown')
-        instance_id = user.get('instance_id', '').strip()
-        region = user.get('region', '').strip()
+        name = (user.get('name') or '').strip() or user.get('instance_id', '未命名')
+        instance_id = (user.get('instance_id') or '').strip()
+        region = (user.get('region') or '').strip()
         resource_group = (user.get('resgroup') or '').strip()
+        bill_endpoint = (user.get('bill_endpoint') or '').strip()
+        cdt_endpoint = (user.get('cdt_endpoint') or '').strip()
         quota = float(user.get('traffic_limit', 180))
 
         if user.get('paused'):
-            lines.append('* %s\n  监控: 已暂停' % common.sanitize(name))
+            lines.append('• %s\n  监控: 已暂停' % common.sanitize(name))
             lines.append('')
             continue
 
-        ak, sk = user['ak'].strip(), user['sk'].strip()
+        ak = (user.get('ak') or '').strip()
+        sk = (user.get('sk') or '').strip()
 
-        # 1. 流量
+        # 1. 流量（同账号复用分池缓存）
         try:
-            traffic_gb = aliyun_api.get_cdt_traffic_gb(ak, sk, region)
+            traffic_gb = _query_traffic_cached(ak, sk, region, cdt_endpoint, traffic_cache)
         except Exception as error:
             LOG.warning('[%s] 流量查询失败: %s', name, common.redact(error))
             traffic_gb = -1
 
         # 2. 实例详情
-        detail = aliyun_api.get_instance_detail(ak, sk, region, instance_id, resource_group)
+        try:
+            detail = aliyun_api.get_instance_detail(ak, sk, region, instance_id, resource_group)
+        except Exception as error:
+            LOG.warning('[%s] 实例详情查询失败: %s', name, common.redact(error))
+            detail = {'status': 'QueryFailed', 'ip': '查询失败', 'spec': '查询失败'}
 
         # 3. 本月账单
-        bill_amount, bill_currency = aliyun_api.get_instance_bill(
-            ak, sk, region, instance_id, user.get('bill_endpoint', ''))
+        try:
+            bill_amount, bill_currency = aliyun_api.get_instance_bill(
+                ak, sk, region, instance_id, bill_endpoint)
+        except Exception as error:
+            LOG.warning('[%s] 账单查询失败: %s', name, common.redact(error))
+            bill_amount, bill_currency = -1, ''
 
-        # 4. 账户余额（同 AK 复用缓存）
-        if ak not in balance_cache:
-            balance_cache[ak] = aliyun_api.get_account_balance(
-                ak, sk, region, user.get('bill_endpoint', ''))
-        balance_amount, balance_currency = balance_cache[ak]
+        # 4. 账户余额（同 AK + 端点复用缓存）
+        bal_key = (ak, bill_endpoint)
+        if bal_key not in balance_cache:
+            try:
+                balance_cache[bal_key] = aliyun_api.get_account_balance(
+                    ak, sk, region, bill_endpoint)
+            except Exception as error:
+                LOG.warning('[%s] 余额查询失败: %s', name, common.redact(error))
+                balance_cache[bal_key] = (None, None)
+        balance_amount, balance_currency = balance_cache[bal_key]
 
         traffic_str, percent = _traffic_line(traffic_gb, quota)
 
         if traffic_gb < 0:
             verdict = '流量查询异常'
-        elif traffic_gb > quota:
+        elif traffic_gb >= quota:
             verdict = '流量已超标，已止损'
         elif percent >= 80:
             verdict = '流量接近阈值，注意'
         else:
             verdict = '正常'
 
-        status_icon = {'Running': '运行中', 'Stopped': '已停止'}.get(detail['status'], detail['status'])
+        raw_status = detail.get('status', 'Unknown')
+        status_cn = _STATUS_CN.get(raw_status, raw_status or '未知')
+        spec_display = detail.get('spec') or '未知'
+        if spec_display == 'N/A':
+            spec_display = '查询失败'
+        ip_display = detail.get('ip') or '未知'
+        if ip_display == 'N/A':
+            ip_display = '查询失败'
 
-        lines.append('* %s (%s)' % (common.sanitize(name), detail['spec']))
-        lines.append('  状态: %s' % status_icon)
-        lines.append('  公网IP: %s' % detail['ip'])
+        lines.append('• %s (%s)' % (common.sanitize(name), spec_display))
+        lines.append('  状态: %s' % status_cn)
+        lines.append('  公网IP: %s' % ip_display)
         lines.append('  流量: %s / 阈值 %.0fGB' % (traffic_str, quota))
         free_line, free_state = _free_quota_line(traffic_gb, region)
         if free_line:
@@ -111,17 +169,13 @@ def build_report(config):
         lines.append('  评价: %s' % verdict)
         lines.append('')
 
-    # ⚠️ 这里原本写的是「次月流量重置后自动开机」—— 那是错的，已改。
-    #    本版装在被监控的机器自己身上，机器关机后脚本也停了，
-    #    开不了机。不能再向用户承诺做不到的事。
+    # 说明：本版装在被监控的机器自己身上，机器关机后脚本也停了，无法自动开机。
     lines.append('提示: 流量达到阈值会自动关机止损（关机后需手动开机，')
     lines.append('      或用 Cloudflare 版实现自动复活）。')
 
-    # 按账号再汇总一遍。为什么放在最后：
-    # 逐台看是「明细」，按账号看是「总账」。免费额度是按账号算的，
-    # 多台机器共享一份额度，只看明细容易误判「每台都安全」。
-    # 只有 2 个以上账号时才有必要展示 —— 单个账号的汇总与明细完全重复。
-    if len(account_summary.group_by_account(users)) >= 2:
+    # 按账号汇总：多账号或同账号下存在多台机器共享额度时附带总账
+    groups = account_summary.group_by_account(users)
+    if len(groups) >= 2 or any(len(members) >= 2 for _, members in groups):
         lines.append('')
         lines.append('-' * 30)
         lines.append('')

@@ -7,7 +7,8 @@
  */
 import * as common from '../src/common.js';
 import * as guard from '../src/guard.js';
-import { withRequestContext } from '../src/request-context.js';
+import * as api from '../src/aliyun-api.js';
+import { withRequestContext, requestContext } from '../src/request-context.js';
 
 let pass = 0, fail = 0;
 function check(name, cond, extra = '') {
@@ -158,6 +159,35 @@ console.log('--- 3. 暂停监控的机器超标要提醒（但不关机）---');
   const env = await newEnv([user({ paused: true })]);
   await quiet(() => run(env));
   check('暂停 + 流量安全：不提醒', S.telegram.length === 0);
+}
+
+console.log('--- 4. 保命优先级：止损关机必须优先于财务查询，且中间态关机记下发时间 ---');
+{
+  // 只剩 3 次子请求（刚好够 ListCdtInternetTraffic + DescribeInstances + StopInstance），
+  // 如果 checkMoney 先跑就会把预算吃光导致 StopInstance 失败。
+  S = { actions: [], telegram: [], gb: 195, status: 'Running' };
+  const env = await newEnv([user({ balance_limit: 10, bill_limit: 5 })]);
+  await quiet(() => withRequestContext(async () => {
+    const cfg = await common.loadConfig(env);
+    const st = {};
+    requestContext().budget.used = api.SUBREQUEST_BUDGET - 3;
+    await guard.checkOne(env, cfg.users[0], cfg, st, () => {}, []);
+    check('仅剩 3 次预算时必须先完成 StopInstance 止损，不能被财务查询挤爆',
+      S.actions.includes('StopInstance') && !S.actions.includes('QueryAccountBalance'),
+      S.actions.join(','));
+  }));
+}
+{
+  // Starting 中间态下发关机成功，必须记录 stop_sent_at；下一轮若仍在 Running 必须报「关机未生效」
+  S = { actions: [], telegram: [], gb: 195, status: 'Starting' };
+  const env = await newEnv([user()]);
+  await quiet(() => run(env));
+  const st1 = await common.loadState(env);
+  check('中间态下发关机成功后记下了 stop_sent_at', Number(st1['i-a']?.stop_sent_at) > 0, JSON.stringify(st1['i-a']));
+  S.status = 'Running';
+  await quiet(() => run(env));
+  check('中间态关机后下一轮仍在运行：发出「关机未生效」告警',
+    S.telegram.some((t) => t.includes('关机未生效')), S.telegram.join('\n'));
 }
 
 globalThis.fetch = realFetch;

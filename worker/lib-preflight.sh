@@ -208,6 +208,15 @@ auto_install_node() {
       elif command -v python3 >/dev/null 2>&1 && \
            python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmpdir/$pkg" "$tmpdir" 2>/dev/null; then
         unpacked="ok"
+      elif command -v powershell.exe >/dev/null 2>&1; then
+        local win_zip="$tmpdir/$pkg" win_dir="$tmpdir"
+        if command -v cygpath >/dev/null 2>&1; then
+          win_zip="$(cygpath -w "$tmpdir/$pkg")"
+          win_dir="$(cygpath -w "$tmpdir")"
+        fi
+        if powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$win_zip' -DestinationPath '$win_dir' -Force" >/dev/null 2>&1; then
+          unpacked="ok"
+        fi
       fi
       ;;
   esac
@@ -474,7 +483,7 @@ preflight_all() {
     major="$(node_major)"
     if [ -n "$major" ] && [ "$major" -lt 22 ] 2>/dev/null; then
       printf '  %b Node.js 装了，但版本偏旧（%s）\n' "${YELLOW}[注意]${RESET}" "$(node -v)"
-      printf '         建议 18 或以上。如果你的系统包管理器只能装到旧版，\n'
+      printf '         建议 22 或以上（推荐使用当前 LTS 版本）。如果系统包管理器只能装到旧版，\n'
       printf '         用 nvm 装新版：%b\n' "${CYAN}https://github.com/nvm-sh/nvm${RESET}"
       ready=0
     else
@@ -541,7 +550,7 @@ preflight_all() {
     printf '\n%b\n' "${BOLD}Node.js 缺失。要现在自动安装吗？${RESET}"
     printf '  （装在你的用户目录下，不动系统里已有的东西，也不需要管理员密码）\n\n'
     local ans=""
-    read -r -p "  输入 y 回车 = 自动装 / 直接回车 = 看手动安装方式： " ans
+    read -r -p "  输入 y 回车 = 自动装 / 直接回车 = 看手动安装方式： " ans || ans=""
     printf '\n'
     case "$ans" in
       y|Y|yes|YES)
@@ -640,23 +649,50 @@ ensure_kv_id() {
   cp "$cfg" "$backup" || { err "无法备份配置文件，已中止。"; return 1; }
 
   # 2) 临时注释掉 [[kv_namespaces]] 段，让 wrangler 能启动
-  #    用 python 做，避免 sed 在不同平台的转义差异；失败则还原。
+  #    优先用 python，无 python 时回退到 node，保留原文件行尾；失败则还原。
+  preflight_use_local_node 2>/dev/null || true
   local tmpcfg="${cfg}.tmp-$$"
-  local _PY
-  if command -v python3 >/dev/null 2>&1; then _PY=python3; else _PY=python; fi
-  if ! "$_PY" - "$cfg" "$tmpcfg" <<'PYEOF'
+  local _PY="" _NODE=""
+  if command -v python3 >/dev/null 2>&1; then
+    _PY="python3"
+  elif command -v python >/dev/null 2>&1; then
+    _PY="python"
+  fi
+  _NODE="$(command -v node 2>/dev/null || true)"
+
+  local commented_ok=0
+  if [ -n "$_PY" ]; then
+    if "$_PY" - "$cfg" "$tmpcfg" <<'PYEOF'
 import re, sys
 src, dst = sys.argv[1], sys.argv[2]
-s = open(src, encoding="utf-8").read()
+with open(src, "rb") as fh:
+    s = fh.read().decode("utf-8")
 # ⚠️ 必须用标准 TOML 注释符 `#`。踩坑：曾用自定义前缀 _CDTGUARD_OFF_，
 #    wrangler 直接报 Invalid character, expected "=" —— TOML 只认 # 开头。
-s = re.sub(r'^\[\[kv_namespaces\]\]', r'# CDT_GUARD_OFF [[kv_namespaces]]', s, flags=re.M)
-s = re.sub(r'^binding\s*=\s*"CDT_GUARD_KV"', r'# CDT_GUARD_OFF binding = "CDT_GUARD_KV"', s, flags=re.M)
-s = re.sub(r'^id\s*=\s*""', r'# CDT_GUARD_OFF id = ""', s, flags=re.M)
-open(dst, "w", encoding="utf-8").write(s)
+s = re.sub(r'^[ \t]*\[\[kv_namespaces\]\]', r'# CDT_GUARD_OFF [[kv_namespaces]]', s, flags=re.M)
+s = re.sub(r'^[ \t]*binding[ \t]*=[ \t]*"CDT_GUARD_KV"', r'# CDT_GUARD_OFF binding = "CDT_GUARD_KV"', s, flags=re.M)
+s = re.sub(r'^[ \t]*id[ \t]*=[ \t]*""', r'# CDT_GUARD_OFF id = ""', s, flags=re.M)
+with open(dst, "wb") as fh:
+    fh.write(s.encode("utf-8"))
 PYEOF
-  then
-    err "临时改写配置文件失败，已中止。"
+    then
+      commented_ok=1
+    fi
+  elif [ -n "$_NODE" ]; then
+    if "$_NODE" -e '
+      const fs = require("fs");
+      const [src, dst] = process.argv.slice(1);
+      let s = fs.readFileSync(src, "utf8");
+      s = s.replace(/^[ \t]*\[\[kv_namespaces\]\]/gm, "# CDT_GUARD_OFF [[kv_namespaces]]");
+      s = s.replace(/^[ \t]*binding[ \t]*=[ \t]*"CDT_GUARD_KV"/gm, "# CDT_GUARD_OFF binding = \"CDT_GUARD_KV\"");
+      s = s.replace(/^[ \t]*id[ \t]*=[ \t]*""/gm, "# CDT_GUARD_OFF id = \"\"");
+      fs.writeFileSync(dst, Buffer.from(s, "utf8"));
+    ' "$cfg" "$tmpcfg"; then
+      commented_ok=1
+    fi
+  fi
+  if [ "$commented_ok" -ne 1 ]; then
+    err "临时改写配置文件失败（需要 Python 或 Node.js），已中止。"
     rm -f "$tmpcfg" "$backup"
     return 1
   fi
@@ -665,14 +701,13 @@ PYEOF
 
   # 3) 现在 wrangler 可用了，去云端查同名存储
   local listed rc found_id="" clean=""
-  # shellcheck disable=SC2086
-  listed="$($WC kv namespace list 2>/dev/null)"
+  listed="$("$WC" kv namespace list 2>/dev/null)"
   rc=$?
 
   if [ $rc -ne 0 ] || [ -z "$listed" ]; then
     # ⚠️ 与「没有同名存储」严格区分：这多半是没登录 / 网络不通，
     #    绝不能往下走「新建」，否则会误报成「新建失败」把用户带偏。
-    err "查询云端存储列表失败（可能是还没登录，或网络不通）。"
+    [ -n "$quiet" ] || err "查询云端存储列表失败（可能是还没登录，或网络不通）。"
     cp "$backup" "$cfg"; rm -f "$backup"
     return 1
   fi
@@ -697,19 +732,34 @@ PYEOF
   #   存有 config 数据**的那个；都没有就选第一个，但**明确警告**用户
   #   存在多个同名存储，避免他默默读到空的那个还以为是配置丢了。
   local all_ids=""
-  if command -v "$_PY" >/dev/null 2>&1; then
-    all_ids="$(printf '%s' "$clean" | "$_PY" -c "
+  if [ -n "$_PY" ]; then
+    all_ids="$(printf '%s' "$clean" | "$_PY" - "$kv_name" <<'PYEOF' 2>/dev/null
 import sys, json
+target = sys.argv[1]
 try:
     data = json.load(sys.stdin)
 except Exception:
     sys.exit(0)
 for item in (data or []):
-    if item.get('title') == '$kv_name':
-        print(item.get('id', ''))
-" 2>/dev/null)"
+    if item.get("title") == target:
+        print(item.get("id", ""))
+PYEOF
+    )"
+  elif [ -n "$_NODE" ]; then
+    all_ids="$(printf '%s' "$clean" | "$_NODE" -e '
+      const target = process.argv[1];
+      let raw = "";
+      process.stdin.on("data", c => raw += c).on("end", () => {
+        try {
+          const data = JSON.parse(raw);
+          for (const item of (Array.isArray(data) ? data : [])) {
+            if (item && item.title === target && item.id) console.log(item.id);
+          }
+        } catch (_e) {}
+      });
+    ' "$kv_name" 2>/dev/null)"
   else
-    all_ids="$(printf '%s' "$clean" | tr -d ' \n' \
+    all_ids="$(printf '%s' "$clean" | tr -d ' \r\n' \
       | grep -oE "\"id\":\"[0-9a-f]{32}\",\"title\":\"$kv_name\"" \
       | grep -oE '[0-9a-f]{32}')"
   fi
@@ -718,16 +768,14 @@ for item in (data or []):
   [ -n "$all_ids" ] && id_count="$(printf '%s\n' "$all_ids" | wc -l | tr -d ' ')"
 
   if [ "$id_count" -gt 1 ] 2>/dev/null; then
-    # 多个同名：优先挑「里面确实存着 config」的那个
-    local probe_id probe_hit=""
+    # 多个同名：优先挑「里面确实存着 config」的那个（单次请求获取并校验，避免重复请求与管道截断）
+    local probe_id probe_hit="" _hit=""
     while IFS= read -r probe_id; do
       [ -n "$probe_id" ] || continue
       # 走 kv_run（自动补 --remote）：否则 4.x 上读的是本地存储，永远读不到
-      if kv_run "$WC" kv key get config --namespace-id "$probe_id" --text >/dev/null 2>&1; then
-        local _hit
-        _hit="$(kv_run "$WC" kv key get config --namespace-id "$probe_id" --text 2>/dev/null | head -c 40 || true)"
+      if _hit="$(kv_run "$WC" kv key get config --namespace-id "$probe_id" --text 2>/dev/null)"; then
         case "$_hit" in
-          \{*) probe_hit="$probe_id"; break ;;
+          *\{*\}*) probe_hit="$probe_id"; break ;;
         esac
       fi
     done <<EOF
@@ -735,13 +783,13 @@ $all_ids
 EOF
     if [ -n "$probe_hit" ]; then
       found_id="$probe_hit"
-      err "发现 $id_count 个同名存储；已自动选用**存有配置数据**的那个：$found_id"
-      err "建议清理多余的同名存储，避免以后又挑错（Cloudflare 后台 → 存储和数据库 → KV）。"
+      [ -n "$quiet" ] || warn "发现 $id_count 个同名存储；已自动选用存有配置数据的那个：$found_id"
+      [ -n "$quiet" ] || warn "建议清理多余的同名存储，避免以后又挑错（Cloudflare 后台 → 存储和数据库 → KV）。"
     else
       found_id="$(printf '%s\n' "$all_ids" | head -1)"
-      err "发现 $id_count 个同名存储「$kv_name」，但**没有一个**存有配置数据。"
-      err "已暂用第一个：$found_id"
-      err "如果你之前配过机器，配置可能在另一个同名存储里 —— 请到 Cloudflare 后台核对。"
+      [ -n "$quiet" ] || err "发现 $id_count 个同名存储「$kv_name」，但没有一个存有配置数据。"
+      [ -n "$quiet" ] || err "已暂用第一个：$found_id"
+      [ -n "$quiet" ] || err "如果你之前配过机器，配置可能在另一个同名存储里 —— 请到 Cloudflare 后台核对。"
     fi
   elif [ -n "$all_ids" ]; then
     found_id="$(printf '%s\n' "$all_ids" | head -1)"
@@ -749,10 +797,9 @@ EOF
 
   if [ -z "$found_id" ]; then
     local output
-    # shellcheck disable=SC2086
-    if ! output="$($WC kv namespace create "$kv_name" 2>&1)"; then
-      printf '%s\n' "$output"
-      err "新建存储失败，已还原配置文件。"
+    if ! output="$("$WC" kv namespace create "$kv_name" 2>&1)"; then
+      [ -n "$quiet" ] || printf '%s\n' "$output"
+      [ -n "$quiet" ] || err "新建存储失败，已还原配置文件。"
       cp "$backup" "$cfg"; rm -f "$backup"
       return 1
     fi
@@ -762,33 +809,55 @@ EOF
   fi
 
   if [ -z "$found_id" ]; then
-    err "没有拿到存储编号，已还原配置文件。"
+    [ -n "$quiet" ] || err "没有拿到存储编号，已还原配置文件。"
     cp "$backup" "$cfg"; rm -f "$backup"
     return 1
   fi
 
   # 4) 从备份恢复结构，再把真实 id 填进去（只动 id 行的值，行尾不碰）
   cp "$backup" "$cfg" || return 1
-  if "$_PY" - "$cfg" "$found_id" <<'PYEOF'
+  local written_ok=0
+  if [ -n "$_PY" ]; then
+    if "$_PY" - "$cfg" "$found_id" <<'PYEOF'
 import re, sys
 path, new_id = sys.argv[1], sys.argv[2]
 with open(path, "rb") as fh:
     raw = fh.read()
 text = raw.decode("utf-8")
-# Recover KV blocks left commented by an interrupted attempt.
+# 恢复上次中断后残留的临时注释段
 text = re.sub(r"(?m)^# CDT_GUARD_OFF ", "", text)
-new_text, n = re.subn(r'^([ \t]*id\s*=\s*)"[^"]*"', lambda m: m.group(1) + '"' + new_id + '"',
+new_text, n = re.subn(r'^([ \t]*id[ \t]*=[ \t]*)"[^"]*"', lambda m: m.group(1) + '"' + new_id + '"',
                       text, count=1, flags=re.M)
 if n == 0:
     sys.exit(1)
 with open(path, "wb") as fh:
     fh.write(new_text.encode("utf-8"))
 PYEOF
-  then
+    then
+      written_ok=1
+    fi
+  elif [ -n "$_NODE" ]; then
+    if "$_NODE" -e '
+      const fs = require("fs");
+      const [path, newId] = process.argv.slice(1);
+      let text = fs.readFileSync(path, "utf8");
+      text = text.replace(/^# CDT_GUARD_OFF /gm, "");
+      let replaced = false;
+      const next = text.replace(/^([ \t]*id[ \t]*=[ \t]*)"[^"]*"/m, (_m, p1) => {
+        replaced = true;
+        return p1 + "\"" + newId + "\"";
+      });
+      if (!replaced) process.exit(1);
+      fs.writeFileSync(path, Buffer.from(next, "utf8"));
+    ' "$cfg" "$found_id"; then
+      written_ok=1
+    fi
+  fi
+  if [ "$written_ok" -eq 1 ]; then
     [ -n "$quiet" ] || ok "存储编号已写入配置文件：$found_id"
     return 0
   fi
-  err "写配置文件失败，已从备份恢复。"
+  [ -n "$quiet" ] || err "写配置文件失败，已从备份恢复。"
   cp "$backup" "$cfg"; rm -f "$backup"
   return 1
 }
@@ -798,12 +867,21 @@ PYEOF
 # 不复用旧账号缓存、不根据邮箱猜地址；2=未部署，1=无法确认。
 # ===========================================================================
 probe_worker_url() {
-  # Never trust a URL left by another login or guess subdomains from email.
-  local name account token_out rc
-  name="$(sed -n 's/^[[:space:]]*name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' wrangler.toml | head -1)"
-  account="${CLOUDFLARE_ACCOUNT_ID:-$(sed -n 's/^[[:space:]]*account_id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' wrangler.toml | head -1)}"
+  # 始终以当前登录账号的线上接口结果为准，绝不信任其他账号遗留的本地缓存
+  preflight_use_local_node 2>/dev/null || true
+  local name="" account="" token_out="" rc=0 node_bin=""
+  node_bin="$(command -v node 2>/dev/null || true)"
+  [ -n "$node_bin" ] || return 1
+
+  if [ -f wrangler.toml ]; then
+    # 仅在进入第一个 [表头] 之前读取顶层 name 与 account_id，避免误读子表里的同名字段
+    name="$(awk '/^[[:space:]]*\[/{exit} /^[[:space:]]*name[[:space:]]*=/{if (match($0, /"[^"]*"/)) {print substr($0, RSTART+1, RLENGTH-2); exit}}' wrangler.toml 2>/dev/null || true)"
+    account="${CLOUDFLARE_ACCOUNT_ID:-$(awk '/^[[:space:]]*\[/{exit} /^[[:space:]]*account_id[[:space:]]*=/{if (match($0, /"[^"]*"/)) {print substr($0, RSTART+1, RLENGTH-2); exit}}' wrangler.toml 2>/dev/null || true)}"
+  else
+    account="${CLOUDFLARE_ACCOUNT_ID:-}"
+  fi
   token_out="$(cf_auth_run auth token --json 2>/dev/null)" || return 1
-  printf '%s' "$token_out" | NODE_USE_ENV_PROXY=1 node src/probe-worker.mjs "${name:-cdt-guard}" "$account"
+  printf '%s' "$token_out" | NODE_USE_ENV_PROXY=1 "$node_bin" src/probe-worker.mjs "${name:-cdt-guard}" "$account"
   rc=$?
   return "$rc"
 }
@@ -813,8 +891,7 @@ kv_wrangler_whoami() {
   local WC
   WC="$(kv_wrangler)"
   [ -n "$WC" ] || return 1
-  # shellcheck disable=SC2086
-  $WC whoami 2>/dev/null
+  "$WC" whoami 2>/dev/null
 }
 
 # Authentication must not depend on a deployed Worker or a KV namespace.

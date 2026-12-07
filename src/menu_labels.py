@@ -70,33 +70,36 @@ def build_device_button(name, paused=False):
 def parse_device_button(text):
     """从按钮文字反查实例名。
 
-    不是实例按钮则返回 None。用于「点击之后」「按钮消失了」的场景 ——
-    用户可能直接手打或翻历史消息重发，这时靠文字也能对上。
+    不是实例按钮则返回 None。同时兼容 iOS / 桌面端自动补上的变体选择符（\ufe0f）。
     """
     if not text:
         return None
-    raw = str(text).strip()
-    # 去掉暂停标记
-    if raw.startswith('\u23f8 '):
-        raw = raw[2:].strip()
-    if not raw.startswith(DEVICE_PREFIX):
+    raw = str(text).replace('\ufe0f', '').strip()
+    # 去掉暂停标记（兼容有无空格）
+    if raw.startswith('\u23f8'):
+        raw = raw[1:].strip()
+    prefix_icon = DEVICE_PREFIX.replace('\ufe0f', '').strip()
+    if not raw.startswith(prefix_icon):
         return None
-    return raw[len(DEVICE_PREFIX):].strip()
+    name = raw[len(prefix_icon):].strip()
+    return name or None
 
 
 def match_main(text, label):
     """判断一条输入是否等于某个主菜单按钮。
 
-    同时接受「带 emoji 的按钮文字」和「去掉 emoji 的纯文字」，
-    这样你既可以直接点按钮，也可以手打「总览」两个字。
+    同时接受「带图标的按钮文字」和「去掉图标的纯文字」，
+    这样既可以直接点按钮，也可以手打「总览」两个字。
     """
     if not text:
         return False
     raw = str(text).strip()
     if raw == label:
         return True
-    # 纯文字别名：去掉 emoji 与空格后比较
-    return _strip_icon(raw) == _strip_icon(label)
+    # 纯文字别名：去掉图标与空格后比较（空结果绝不误匹配）
+    stripped_raw = _strip_icon(raw)
+    stripped_lbl = _strip_icon(label)
+    return bool(stripped_raw) and stripped_raw == stripped_lbl
 
 
 def _strip_icon(text):

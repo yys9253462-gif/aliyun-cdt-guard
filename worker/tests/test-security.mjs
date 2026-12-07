@@ -85,10 +85,26 @@ console.log('--- 3. 部署脚本 ---');
   const sh = fs.readFileSync(new URL('../deploy.sh', import.meta.url), 'utf8');
   check('自检用 POST（才会向 Telegram 注册 Webhook）', /curl -s --max-time 25 -X POST -H "X-CDT-Key/.test(sh));
   const dir = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  // 视窗系统下优先定位 Git Bash，避免 PATH 里的 bash 落到 WSL 而无法识别盘符路径
+  const pickBash = () => {
+    if (process.platform !== 'win32') return { bin: 'bash', workDir: dir };
+    const candidates = [
+      'C:\\Program Files\\Git\\bin\\bash.exe',
+      'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+      'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return { bin: c, workDir: dir };
+    }
+    const m = dir.match(/^([A-Za-z]):\/(.*)$/);
+    return { bin: 'bash', workDir: m ? `/mnt/${m[1].toLowerCase()}/${m[2]}` : dir };
+  };
+  const { bin: bashBin, workDir } = pickBash();
   const test = (secret) => {
     try {
-      execFileSync('bash', ['-c', `cd "${dir}" && . ./deploy.sh >/dev/null 2>&1; is_strong_secret "$1" && echo yes || echo no`, '_', secret], { encoding: 'utf8' });
-      return execFileSync('bash', ['-c', `cd "${dir}" && . ./deploy.sh >/dev/null 2>&1; is_strong_secret "$1" && echo yes || echo no`, '_', secret], { encoding: 'utf8' }).trim();
+      // 显式校验函数已加载成功再判结果，避免命令不存在时因退出码非零伪装成 no（假阳性）
+      const cmd = `cd "$1" && . ./deploy.sh >/dev/null 2>&1 && declare -F is_strong_secret >/dev/null && { is_strong_secret "$2" && echo yes || echo no; }`;
+      return execFileSync(bashBin, ['-c', cmd, '_', workDir, secret], { encoding: 'utf8' }).trim();
     } catch (e) { return 'error'; }
   };
   check('「abc123」这种短密钥被拒绝', test('abc123') === 'no');
@@ -103,6 +119,24 @@ console.log('--- 4. 打码 ---');
   check('错误信息里的 AccessKey ID 被打码', !msg.includes('LTAI5tReal0000000000'), msg);
   check('错误信息里的 Secret 被打码', !msg.includes(SK), msg);
   check('通知用的 sanitize 也打码', !common.sanitize(`key ${SK}`).includes(SK));
+  const botTok = '123456789:AAHfake_bot-token_0123456789xyz';
+  const botLog = common.redact(`fetch failed https://api.telegram.org/bot${botTok}/sendMessage`);
+  check('含下划线/连字符的电报机器人令牌被打码', !botLog.includes(botTok) && botLog.includes('[已隐藏]'), botLog);
+  const whSec = 'my-webhook-secret-0123456789-abcdef';
+  const whLog = common.redact(`POST https://demo.workers.dev/webhook/${whSec} 500`);
+  check('Webhook 路径中的密钥段被打码', !whLog.includes(whSec) && whLog.includes('/webhook/[已隐藏]'), whLog);
+}
+
+console.log('--- 4b. 过期设阈值向导也由巡检顺手清理 ---');
+{
+  const env = { CDT_GUARD_KV: new FakeKV() };
+  await common.setLimitWizard(env, '1', { step: 'manual' });
+  const sessions = await common.loadSessions(env);
+  sessions['1'].limitWizard.at -= common.WIZARD_TTL_SECONDS + 5;
+  await env.CDT_GUARD_KV.put(common.KV_SESSION, JSON.stringify(sessions));
+  const n = await common.purgeExpiredWizards(env);
+  const after = await common.loadSessions(env);
+  check('过期 limitWizard 会被 purgeExpiredWizards 清理', n === 1 && !after['1'], JSON.stringify({ n, after }));
 }
 
 console.log('--- 5. 文档 ---');

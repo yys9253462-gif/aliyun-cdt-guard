@@ -1,5 +1,6 @@
 import { groupByAccount, maskAk } from './account-summary.js';
 import { describeRegions } from './aliyun-api.js';
+import { sanitize } from './common.js';
 import { ERR_CREDENTIAL, classifyError } from './credential-error.js';
 import { LBL_ADD_ACCOUNT, LBL_DEVICES } from './menu-labels.js';
 
@@ -51,17 +52,17 @@ async function buildCredentialReport(config) {
   lines.push(`共 ${total} 个账号，其中 ${okCount} 个正常` + (badCount ? `，⚠️ ${badCount} 个凭据已失效` : "") + (tempFailed.length ? `，${tempFailed.length} 个暂时查不通` : "") + "。");
   lines.push("");
   for (const g of groups) {
-    lines.push(`* 账号 ${g.akDisplay}（${g.count} 台机器）`);
+    lines.push(`\xB7 账号 ${g.akDisplay}（${g.count} 台机器）`);
     if (g.ok) {
       lines.push("  ✅ 凭据有效");
     } else if (g.kind === ERR_CREDENTIAL) {
       lines.push("  ❌ 凭据已失效 —— 该账号下的机器当前监控中断");
       lines.push("  影响的机器:");
       for (const n of g.names) {
-        lines.push(`    \xB7 ${n}`);
+        lines.push(`    \xB7 ${sanitize(n)}`);
       }
       lines.push("");
-      lines.push(`  原因: ${g.reason.split("\n")[0]}`);
+      lines.push(`  原因: ${sanitize(g.reason.split("\n")[0])}`);
       lines.push("  怎么处理（二选一）:");
       lines.push(`   1. 机器还在用 → 点「${LBL_ADD_ACCOUNT}」重新填一份有效凭据。`);
       lines.push("      （同一账号下的机器会被认出，不会重复添加。）");
@@ -69,7 +70,7 @@ async function buildCredentialReport(config) {
       lines.push(`      点「${LBL_DEVICES}」选中该机器，把它从监控里删除。`);
     } else {
       lines.push("  ⏳ 暂时查不通（不是凭据问题，稍后再试）");
-      lines.push(`  原因: ${g.reason.split("\n")[0]}`);
+      lines.push(`  原因: ${sanitize(g.reason.split("\n")[0])}`);
     }
     lines.push("");
   }

@@ -14,6 +14,18 @@ fi
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR" || exit 1
 
+# 跨平台超时封装：兼容 Linux（timeout）、macOS（gtimeout）及无 timeout 环境
+run_with_timeout() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
 total_fail=0
 
 echo "=========================================="
@@ -33,21 +45,21 @@ echo ""
 echo "=========================================="
 echo " 3/13  集成自检（不联网）"
 echo "=========================================="
-timeout 60 "$NODE" tests/test-integration.mjs
+run_with_timeout 60 "$NODE" tests/test-integration.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
 echo "=========================================="
 echo " 4/13  添加账号流程自检（不联网）"
 echo "=========================================="
-timeout 60 "$NODE" tests/test-add-account.mjs
+run_with_timeout 60 "$NODE" tests/test-add-account.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
 echo "=========================================="
 echo " 5/13  凭据失效处理自检（不联网）"
 echo "=========================================="
-timeout 60 "$NODE" tests/test-credential.mjs
+run_with_timeout 60 "$NODE" tests/test-credential.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
@@ -55,7 +67,7 @@ echo "=========================================="
 echo " 6/13  巡检回执文案自检（不联网）"
 echo "=========================================="
 # 钉死「回执里不能出现 [object Object]」与「失败不能显示成成功」
-timeout 60 "$NODE" tests/test-inspection-reply.mjs
+run_with_timeout 60 "$NODE" tests/test-inspection-reply.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
@@ -63,7 +75,7 @@ echo "=========================================="
 echo " 7/13  机器身份定位自检（不联网）"
 echo "=========================================="
 # 钉死「两台同名前缀机器不能串台」，否则会删错机器
-timeout 60 "$NODE" tests/test-device-identity.mjs
+run_with_timeout 60 "$NODE" tests/test-device-identity.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
@@ -73,7 +85,7 @@ echo "=========================================="
 # 这一组盯的是「会算错、但不报错」的两类问题：
 #   - 免费额度按台累加（3 台海外算成 600GB）
 #   - 阈值不合法被当成 0，导致每轮巡检都强制关机
-timeout 60 "$NODE" tests/test-quota-limit.mjs
+run_with_timeout 60 "$NODE" tests/test-quota-limit.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
@@ -83,7 +95,7 @@ echo "=========================================="
 # 用**线上真实配置参数**（region=ap-southeast-6 / traffic_limit=180）
 # 跑完整边界序列：正好等于阈值、刚超一点、严重超标、已停止时超标、
 # 阈值被改坏、阈值高于免费额度。直接观察真实链路有没有下发 StopInstance。
-timeout 60 "$NODE" tests/test-threshold-live.mjs
+run_with_timeout 60 "$NODE" tests/test-threshold-live.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
@@ -94,7 +106,7 @@ echo "=========================================="
 #   · 档位文字各种写法都要认（180GB / 180 / ✅ 180GB / 手动输入）
 #   · 非法值（0 / 负数 / NaN / 乱填）必须被拒绝，**不改配置**
 #   · 主菜单精简为 9 项后，新入口都在、老标签仍可匹配
-timeout 60 "$NODE" tests/test-set-limit.mjs
+run_with_timeout 60 "$NODE" tests/test-set-limit.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
@@ -107,14 +119,14 @@ echo "=========================================="
 #   - 正文里的落单星号「吃掉」告警标题的加粗
 #   - 余额被重复查询，白白消耗子请求预算
 #   - 子请求撞上 50 上限导致整个请求崩掉
-timeout 60 "$NODE" tests/test-telegram-limits.mjs
+run_with_timeout 60 "$NODE" tests/test-telegram-limits.mjs
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
 echo "=========================================="
 echo " 12/13  部署脚本自检（不联网）"
 echo "=========================================="
-timeout 240 bash tests/test-scripts.sh
+run_with_timeout 240 bash tests/test-scripts.sh
 [ $? -ne 0 ] && total_fail=$((total_fail + 1))
 
 echo ""
@@ -132,10 +144,10 @@ else
 fi
 
 echo "新增修复回归测试"
-bash tests/test-login.sh || total_fail=$((total_fail + 1))
-bash tests/test-deploy-guard.sh || total_fail=$((total_fail + 1))
+run_with_timeout 60 bash tests/test-login.sh || total_fail=$((total_fail + 1))
+run_with_timeout 60 bash tests/test-deploy-guard.sh || total_fail=$((total_fail + 1))
 for test in tests/test-worker-account.mjs tests/test-bind-chat.mjs tests/test-config-key.mjs tests/test-cdt-traffic.mjs tests/test-manual-stop-rotation.mjs tests/test-stop-gaps.mjs tests/test-early-warning.mjs tests/test-notify-start.mjs tests/test-round2-fixes.mjs tests/test-round3-fixes.mjs tests/test-quota-pools.mjs tests/test-config-sync.mjs tests/test-security.mjs; do
-  "$NODE" "$test" || total_fail=$((total_fail + 1))
+  run_with_timeout 60 "$NODE" "$test" || total_fail=$((total_fail + 1))
 done
 echo ""
 if [ "$total_fail" -eq 0 ]; then

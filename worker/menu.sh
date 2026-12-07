@@ -24,7 +24,7 @@
 
 set -u
 
-DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 cd "$DIR" || { echo "无法进入项目目录"; exit 1; }
 
 # ---------------------------------------------------------------------------
@@ -136,8 +136,7 @@ run_wrangler() {
 #   候选最多 10 秒）。正常命中第一个候选就返回，不会卡。
 is_deployed() {
   local url=""
-  url="$(probe_worker_url 2>/dev/null || true)"
-  [ -n "$url" ]
+  url="$(probe_worker_url 2>/dev/null)" && [ -n "$url" ]
 }
 
 # 读当前配置里有多少台机器、多少个账号
@@ -159,34 +158,15 @@ is_deployed() {
 #    「真没配」还是「读不到」。所以现在把失败单独标成 ERR，
 #    状态栏见到 ERR 会直接显示成「读取失败」并提示去查，不再冤枉用户。
 config_stats() {
-  local raw=""
   # 🔴 必须走 kvx（自动补 --remote），否则在 wrangler 4.x 上会读到
   #    **本地空存储**，把「云端有配置」误判成「还没配机器」。
-  #    详见 lib-kv.sh 头部说明。
-  #
-  # ⚠️ 这里**不能**用 run_wrangler 兜底 —— 那会漏掉 --remote，
-  #    在 4.x 上又回到「静默读本地空存储」的老毛病。
-  #    兼容层不可用时，宁可报 ERR（提示用户去查），也绝不给出
-  #    「还没配机器」这种会误导人的结论。
-  if declare -F kvx >/dev/null 2>&1; then
-    raw="$(kvx kv key get config --binding CDT_GUARD_KV --text 2>/dev/null || true)"
-  else
+  #    且严禁把「读取失败（未登录/断网/KV 编号未配/解析失败）」谎报成 EMPTY！
+  if ! declare -F kvx >/dev/null 2>&1; then
     printf 'ERR'
     return 0
   fi
-  raw="$(printf '%s\n' "$raw" | grep -E '^\{.*\}$' | head -1 || true)"
-  if [ -z "$raw" ]; then
-    printf 'EMPTY'
-    return 0
-  fi
-  # ⚠️ 不要写死 node 路径 —— 换台机器就找不到。动态取。
-  #
-  # 🔴 这里**必须**用 preflight_node / local_node_bindir，不能直接 `command -v node`：
-  #    本项目的 preflight 会自动把 Node 装到自己的目录（~/.cdt-guard/node 之类），
-  #    那个目录**不在 PATH 里**。所以新手刚装完、还没重开终端时，
-  #    `command -v node` 找不到，统计就会显示「0 台机器 0 个账号」——
-  #    用户明明配好了机器，菜单却说他什么都没配，非常吓人。
-  #    preflight_node 会先把本地目录加进 PATH，就认得出来了。
+
+  # 先让本地自装 Node 进入 PATH，确保后续解析与缺失确认都找得到 node
   if declare -F preflight_node >/dev/null 2>&1; then
     preflight_node >/dev/null 2>&1 || true
   fi
@@ -195,19 +175,41 @@ config_stats() {
   if [ -z "$node_bin" ] && declare -F local_node_bindir >/dev/null 2>&1; then
     local _lb=""
     _lb="$(local_node_bindir 2>/dev/null || true)"
-    [ -n "$_lb" ] && [ -x "$_lb/node" ] && node_bin="$_lb/node"
+    if [ -n "$_lb" ] && [ -x "$_lb/node" ]; then
+      node_bin="$_lb/node"
+    elif [ -n "$_lb" ] && [ -x "$_lb/node.exe" ]; then
+      node_bin="$_lb/node.exe"
+    fi
   fi
-  # 读到了 JSON 却连 node 都没有 → 是「读不到」，不是「没配」
   if [ -z "$node_bin" ]; then
     printf 'ERR'
     return 0
   fi
+
+  local raw="" kv_rc=0
+  raw="$(kvx kv key get config --binding CDT_GUARD_KV --text 2>&1)" || kv_rc=$?
+  if [ "$kv_rc" -ne 0 ]; then
+    # 必须通过 kv key list 明确核实 config 键确实不存在（MISSING），才返回 EMPTY；
+    # 任何网络/登录/存储编号异常一律返回 ERR，绝不谎报「还没配机器」。
+    if declare -F kv_confirm_config_missing >/dev/null 2>&1 && kv_confirm_config_missing "$node_bin"; then
+      printf 'EMPTY'
+    else
+      printf 'ERR'
+    fi
+    return 0
+  fi
+
   local parsed=""
   parsed="$(printf '%s' "$raw" | "$node_bin" -e '
     let d="";
     process.stdin.on("data",c=>d+=c).on("end",()=>{
+      const text = d.trim();
+      if (!text || text === "Value not found") { console.log("EMPTY_VAL"); return; }
+      const start = text.indexOf("{");
+      if (start < 0) { console.log("PARSE_FAIL"); return; }
       try{
-        const o=JSON.parse(d);
+        const o=JSON.parse(text.slice(start));
+        if (!o || typeof o !== "object" || Array.isArray(o)) { console.log("PARSE_FAIL"); return; }
         const users=Array.isArray(o.users)?o.users:[];
         const aks=new Set(users.map(u=>String(u.ak||"").trim()).filter(Boolean));
         console.log(users.length+" "+aks.size);
@@ -215,10 +217,10 @@ config_stats() {
     });
   ' 2>/dev/null || true)"
 
-  if [ -z "$parsed" ]; then
+  if [ -z "$parsed" ] || [ "$parsed" = "PARSE_FAIL" ]; then
     printf 'ERR'
-  elif [ "$parsed" = "PARSE_FAIL" ]; then
-    printf 'ERR'
+  elif [ "$parsed" = "EMPTY_VAL" ]; then
+    printf 'EMPTY'
   else
     printf 'OK %s' "$parsed"
   fi
@@ -516,7 +518,7 @@ ensure_wrangler_for_menu() {
     warn "你还没登录 Cloudflare。"
     if confirm "现在去登录？"; then
       . ./deploy.sh
-      run_login_only
+      run_login_only || return 1
     else
       info "已取消。需要先登录才能做这件事。"
       return 1
@@ -569,6 +571,7 @@ main() {
       preflight_all
       ;;
     status)    # 直接看配置
+      preflight_use_local_node 2>/dev/null || true
       . ./configure.sh
       show_current
       ;;

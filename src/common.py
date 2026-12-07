@@ -6,10 +6,13 @@
 避免像参考项目那样每个文件复制一份，改一处要改三处。
 """
 import os
+import re
 import sys
 import json
+import math
 import time
 import logging
+import tempfile
 from logging.handlers import TimedRotatingFileHandler
 
 # ----------------------------------------------------------------------------
@@ -87,16 +90,46 @@ def load_config(logger=None):
         return json.load(fp)
 
 
-def save_config(config):
-    """保存配置，并强制收紧权限（内含密钥信息）。"""
-    tmp = CONFIG_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as fp:
-        json.dump(config, fp, ensure_ascii=False, indent=4)
-    os.replace(tmp, CONFIG_FILE)
+def _atomic_write_json(path, data, indent=2, mode=0o600):
+    """以独占私有权限原子写入 JSON 文件，避免并发冲突、权限竞争窗口及半截文件。"""
+    payload = json.dumps(data, ensure_ascii=False, indent=indent) + '\n'
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix='.' + os.path.basename(path) + '.',
+        suffix='.tmp',
+        dir=parent or '.',
+    )
     try:
-        os.chmod(CONFIG_FILE, 0o600)
-    except OSError:
-        pass
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, 'wb') as fp:
+            fp.write(payload.encode('utf-8'))
+            fp.flush()
+            try:
+                os.fsync(fp.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def save_config(config):
+    """保存配置，并以 0600 权限原子落盘（内含密钥信息）。"""
+    _atomic_write_json(CONFIG_FILE, config, indent=4, mode=0o600)
 
 
 # ----------------------------------------------------------------------------
@@ -114,11 +147,10 @@ def load_state():
 
 def save_state(state, logger=None):
     try:
-        with open(STATE_FILE, 'w', encoding='utf-8') as fp:
-            json.dump(state, fp, ensure_ascii=False, indent=2)
+        _atomic_write_json(STATE_FILE, state, indent=2, mode=0o600)
     except Exception as error:
         if logger:
-            logger.error('保存状态文件失败: %s', error)
+            logger.error('保存状态文件失败: %s', redact(error))
 
 
 def event_allowed(state, key, event, cooldown=NOTIFY_COOLDOWN):
@@ -156,7 +188,13 @@ def append_traffic_history(instance_id, name, traffic_gb, logger=None):
         {"instance_id": "...", "name": "...", "date": "2026-10-10",
          "time": "14:35", "traffic_gb": 0.14}
     """
-    if traffic_gb is None or traffic_gb < 0:
+    if traffic_gb is None:
+        return
+    try:
+        val = float(traffic_gb)
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(val) or val < 0:
         return
     now = now_local()
     day = now.strftime('%Y-%m-%d')
@@ -165,7 +203,7 @@ def append_traffic_history(instance_id, name, traffic_gb, logger=None):
         'name': name,
         'date': day,
         'time': now.strftime('%H:%M'),
-        'traffic_gb': round(float(traffic_gb), 4),
+        'traffic_gb': round(val, 4),
     }
 
     history = []
@@ -191,13 +229,10 @@ def append_traffic_history(instance_id, name, traffic_gb, logger=None):
     history.sort(key=lambda item: (str(item.get('date', '')), str(item.get('time', ''))))
 
     try:
-        tmp = HISTORY_FILE + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as fp:
-            json.dump(history, fp, ensure_ascii=False, indent=2)
-        os.replace(tmp, HISTORY_FILE)
+        _atomic_write_json(HISTORY_FILE, history, indent=2, mode=0o600)
     except Exception as error:
         if logger:
-            logger.error('写入流量台账失败: %s', error)
+            logger.error('写入流量台账失败: %s', redact(error))
 
 
 # ----------------------------------------------------------------------------
@@ -212,30 +247,31 @@ def sanitize(text):
 
 
 _SECRET_KEYS = (
-    'accesskeyid', 'accesskeysecret', 'signature', 'signaturenonce',
-    'securitytoken', 'ststoken', 'authorization', 'credential', 'bot_token',
+    'accesskeyid', 'accesskeysecret', 'access_token', 'clientsecret',
+    'app_secret', 'appsecret', 'bot_token', 'signaturenonce', 'signature',
+    'securitytoken', 'ststoken', 'authorization', 'credential',
 )
+
+# 电报接口路径里的机器人令牌：https://api.telegram.org/bot<数字>:<密钥>/... 或 /bot<数字>:<密钥>
+_RE_TG_BOT_URL = re.compile(r'((?:https?://[^/\s]*)?/bot)\d+:[A-Za-z0-9_-]+')
+# 常见请求头里的令牌值：Bearer <令牌> / QQBot <令牌>
+_RE_AUTH_SCHEME = re.compile(r'(?i)\b(Bearer|QQBot)\s+[^\s,"\'\}\]]+')
+# 键值形式的敏感凭据（支持查询串、请求头、JSON、字典，不跨字段匹配）
+_RE_SECRET_KV = re.compile(
+    r'(?i)(["\']?(?:' + '|'.join(_SECRET_KEYS)
+    + r')["\']?\s*[:=]\s*)(["\']?)([^&\s,"\'\}\]\r\n]+)(\2)'
+)
+# 阿里云明文访问密钥编号（保留 6 位打码如 LTAI5t**** 不受影响）
+_RE_ALIYUN_AK = re.compile(r'\bLTAI[A-Za-z0-9]{10,}\b')
 
 
 def redact(text):
-    """日志里不能出现密钥，做一次粗粒度遮蔽后再入库。"""
+    """日志与外部报错里不能出现密钥，全量正则遮蔽后再输出。"""
     text = str(text)
-    lowered = text.lower()
-    for key in _SECRET_KEYS:
-        idx = lowered.find(key)
-        if idx == -1:
-            continue
-        # 找到 key 之后的等号或冒号，把其后到分隔符之间的值抹掉
-        head = text[:idx]
-        tail = text[idx:]
-        for sep in ('=', ':'):
-            pos = tail.find(sep)
-            if pos != -1:
-                tail = tail[:pos + 1] + '[已隐藏]' + tail[pos + 1:].split('&')[0][0:0] \
-                       + tail[pos + 1 + len(tail[pos + 1:].split('&')[0]):]
-                break
-        text = head + tail
-        lowered = text.lower()
+    text = _RE_TG_BOT_URL.sub(r'\1[已隐藏]', text)
+    text = _RE_AUTH_SCHEME.sub(r'\1 [已隐藏]', text)
+    text = _RE_SECRET_KV.sub(r'\1\2[已隐藏]\4', text)
+    text = _RE_ALIYUN_AK.sub('[已隐藏AK]', text)
     return text
 
 

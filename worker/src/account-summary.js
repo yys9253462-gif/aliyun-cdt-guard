@@ -1,4 +1,5 @@
-import { getCdtTrafficGb, getFreeQuotaGb, isOverseasRegion } from './aliyun-api.js';
+import { getCdtTrafficPools, getFreeQuotaGb, isOverseasRegion } from './aliyun-api.js';
+import { sanitize } from './common.js';
 import { credentialReason, isCredentialError } from './credential-error.js';
 
 function groupByAccount(users) {
@@ -43,12 +44,17 @@ function quotaForGroup(members) {
   return { mainland, overseas };
 }
 async function trafficForGroup(ak, sk, members) {
-  const region = members?.length ? members[0]?.region || "" : "";
+  const endpoint = String((members || []).find((m) => String(m?.cdt_endpoint || "").trim())?.cdt_endpoint || "").trim();
   try {
-    const value = await getCdtTrafficGb(ak, sk, String(members?.[0]?.cdt_endpoint || "").trim());
-    return { trafficGb: value, error: null };
+    const pools = await getCdtTrafficPools(ak, sk, endpoint);
+    return {
+      trafficGb: pools.total,
+      mainlandGb: pools.mainland,
+      overseasGb: pools.overseas,
+      error: null
+    };
   } catch (error) {
-    return { trafficGb: -1, error };
+    return { trafficGb: -1, mainlandGb: -1, overseasGb: -1, error };
   }
 }
 async function summarizeAccounts(config) {
@@ -57,10 +63,10 @@ async function summarizeAccounts(config) {
   for (const { ak, members } of groupByAccount(users)) {
     const sk = String(members[0]?.sk || "").trim();
     const { mainland, overseas } = quotaForGroup(members);
-    const { trafficGb, error } = await trafficForGroup(ak, sk, members);
+    const { trafficGb, mainlandGb, overseasGb, error } = await trafficForGroup(ak, sk, members);
     const names = [];
     for (const user of members) {
-      let name = String(user?.name || user?.instance_id || "未命名").trim();
+      let name = sanitize(String(user?.name || user?.instance_id || "未命名").trim());
       if (user?.paused) name += "（已暂停）";
       names.push(name);
     }
@@ -69,6 +75,8 @@ async function summarizeAccounts(config) {
       names,
       count: members.length,
       trafficGb,
+      mainlandGb,
+      overseasGb,
       mainlandFree: mainland,
       overseasFree: overseas,
       error
@@ -87,7 +95,7 @@ async function buildSummaryText(config) {
   lines.push("");
   for (const info of groups) {
     const active = info.names.filter((n) => !n.includes("已暂停"));
-    lines.push(`* 账号 ${info.akDisplay}（${info.count} 台机器）`);
+    lines.push(`\xB7 账号 ${info.akDisplay}（${info.count} 台机器）`);
     for (const name of info.names) {
       lines.push(`  \xB7 ${name}`);
     }
@@ -95,13 +103,13 @@ async function buildSummaryText(config) {
       if (info.error && isCredentialError(info.error)) {
         const full = credentialReason(info.error);
         const parts = String(full).split(/\n{2,}/);
-        const human = (parts.length > 1 ? parts[parts.length - 1] : full).replace(/\n+/g, " ");
+        const human = sanitize((parts.length > 1 ? parts[parts.length - 1] : full).replace(/\n+/g, " "));
         lines.push(`  本月用量: 查不到 —— ${human}`);
-        lines.push("  ↳ 点「➕ 添加账号」重新填一遍这把新密钥就行：填到同一台机器会**原地更新凭据**，不会多出一台。");
+        lines.push("  ↳ 点「➕ 添加账号」重新填一遍这把新密钥就行：填到同一台机器会*原地更新凭据*，不会多出一台。");
       } else {
         let reason = "";
         if (info.error !== null && info.error !== void 0) {
-          reason = `（${String(info.error).slice(0, 60)}）`;
+          reason = `（${sanitize(info.error).slice(0, 60)}）`;
         }
         lines.push(`  本月用量: 查询失败${reason}`);
       }
@@ -109,12 +117,14 @@ async function buildSummaryText(config) {
       continue;
     }
     const used = info.trafficGb;
+    const overseasUsed = Number.isFinite(info.overseasGb) && info.overseasGb >= 0 ? info.overseasGb : used;
+    const mainlandUsed = Number.isFinite(info.mainlandGb) && info.mainlandGb >= 0 ? info.mainlandGb : used;
     lines.push(`  账号本月总用量: ${used.toFixed(2)} GB`);
     if (info.overseasFree > 0) {
-      const remain = info.overseasFree - used;
+      const remain = info.overseasFree - overseasUsed;
       if (remain >= 0) {
         lines.push(
-          `  非中国内地额度: ${info.overseasFree.toFixed(0)} GB，已用 ${(used / info.overseasFree * 100).toFixed(1)}%，剩 ${remain.toFixed(2)} GB`
+          `  非中国内地额度: ${info.overseasFree.toFixed(0)} GB，已用 ${(overseasUsed / info.overseasFree * 100).toFixed(1)}%，剩 ${remain.toFixed(2)} GB`
         );
       } else {
         lines.push(
@@ -123,10 +133,10 @@ async function buildSummaryText(config) {
       }
     }
     if (info.mainlandFree > 0) {
-      const remain = info.mainlandFree - used;
+      const remain = info.mainlandFree - mainlandUsed;
       if (remain >= 0) {
         lines.push(
-          `  中国内地额度: ${info.mainlandFree.toFixed(0)} GB，已用 ${(used / info.mainlandFree * 100).toFixed(1)}%，剩 ${remain.toFixed(2)} GB`
+          `  中国内地额度: ${info.mainlandFree.toFixed(0)} GB，已用 ${(mainlandUsed / info.mainlandFree * 100).toFixed(1)}%，剩 ${remain.toFixed(2)} GB`
         );
       } else {
         lines.push(

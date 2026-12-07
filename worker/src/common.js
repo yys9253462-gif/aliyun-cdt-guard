@@ -33,6 +33,10 @@ function redact(text) {
     result = result.replace(pattern, "[已隐藏]");
   }
   result = result.replace(/LTAI[A-Za-z0-9]{6,}/g, "[已隐藏]");
+  // 遮蔽电报机器人令牌（含 URL 中的 /bot<id>:<secret> 形式与裸令牌）与 Webhook 网址路径中的密钥段
+  result = result.replace(/(\/bot)\d{6,}:[A-Za-z0-9_-]{20,}/g, "$1[已隐藏]");
+  result = result.replace(/\b\d{6,}:[A-Za-z0-9_-]{20,}\b/g, "[已隐藏]");
+  result = result.replace(/(\/webhook\/)[^/\s?#&"']+/gi, "$1[已隐藏]");
   result = result.replace(/\b[A-Za-z0-9]{24,}\b/g, (m) => {
     if (/[A-Z]/.test(m) && /[a-z]/.test(m)) {
       return "[已隐藏]";
@@ -61,7 +65,7 @@ async function loadConfig(env) {
       console.error("环境变量里的配置不是合法 JSON:", error.message);
     }
   }
-  if (!config) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
     return { users: [], telegram: {} };
   }
   if (!config.telegram && config.bot_token) {
@@ -169,7 +173,10 @@ async function appendTrafficHistoryBatch(env, entries) {
   const list = Array.isArray(entries) ? entries : [];
   const valid = list.filter((e) => {
     const g = e && e.trafficGb;
-    return e && e.instanceId && g !== null && g !== void 0 && Number(g) >= 0;
+    if (!e || !e.instanceId || g === null || g === void 0 || typeof g === "boolean") return false;
+    if (typeof g === "string" && g.trim() === "") return false;
+    const num = Number(g);
+    return Number.isFinite(num) && num >= 0;
   });
   if (!valid.length) {
     return false;
@@ -264,12 +271,17 @@ async function purgeExpiredWizards(env) {
   let purged = 0;
   for (const key of Object.keys(sessions)) {
     const record = sessions[key];
-    const wizard = record && record.wizard;
-    if (wizard && typeof wizard === "object" && nowSeconds() - Number(wizard.at || 0) > WIZARD_TTL_SECONDS) {
-      delete record.wizard;
-      if (!Object.keys(record).length) delete sessions[key];
-      purged += 1;
+    if (!record || typeof record !== "object") continue;
+    let touched = false;
+    for (const field of ["wizard", "limitWizard"]) {
+      const w = record[field];
+      if (w && typeof w === "object" && nowSeconds() - Number(w.at || 0) > WIZARD_TTL_SECONDS) {
+        delete record[field];
+        purged += 1;
+        touched = true;
+      }
     }
+    if (touched && !Object.keys(record).length) delete sessions[key];
   }
   if (purged) await bucket(env).put(KV_SESSION, JSON.stringify(sessions));
   return purged;

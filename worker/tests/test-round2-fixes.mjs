@@ -12,6 +12,8 @@ import fs from 'node:fs';
 import * as common from '../src/common.js';
 import * as guard from '../src/guard.js';
 import * as api from '../src/aliyun-api.js';
+import * as sign from '../src/aliyun-sign.js';
+import * as views from '../src/views.js';
 import * as bot from '../src/bot-listener.js';
 import { withRequestContext } from '../src/request-context.js';
 
@@ -189,6 +191,111 @@ console.log('--- 6. 自检不把密钥放进网址 ---');
   const sh = fs.readFileSync(new URL('../deploy.sh', import.meta.url), 'utf8');
   check('deploy.sh 用请求头 X-CDT-Key 传密钥', sh.includes('-H "X-CDT-Key: ${secret}"'));
   check('deploy.sh 不再拼 /setup?key=${secret}', !sh.includes('/setup?key=${secret}'));
+}
+
+console.log('--- 7. 阿里云签名、分页、国际站账单、实例详情与报表边界回归 ---');
+{
+  // 7a. 签名百分号编码必须包含叹号 ! -> %21（RFC 3986 / 阿里云规范）
+  check('sign.percentEncode 将叹号编码为 %21',
+    sign.percentEncode('a!b') === 'a%21b', sign.percentEncode('a!b'));
+  check('api.percentEncode2 将叹号编码为 %21',
+    api.percentEncode2('a!b') === 'a%21b', api.percentEncode2('a!b'));
+}
+{
+  // 7b. listInstances 缺少 TotalCount 且首满 100 条时必须继续翻第 2 页
+  const origF = globalThis.fetch;
+  let pages = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const params = new URLSearchParams(init.body || '');
+    const page = Number(params.get('PageNumber') || '1');
+    pages += 1;
+    const list = page === 1
+      ? Array.from({ length: 100 }, (_, i) => ({ InstanceId: `i-p1-${i}`, InstanceName: `m${i}`, Status: 'Running' }))
+      : [{ InstanceId: 'i-p2-0', InstanceName: 'm100', Status: 'Running' }];
+    const p = { RequestId: 'x', Instances: { Instance: list } }; // 故意不返回 TotalCount
+    return { ok: true, status: 200, text: async () => JSON.stringify(p), json: async () => p };
+  };
+  try {
+    const all = await ctx(() => api.listInstances('A', 'B', 'ap-northeast-1', 1));
+    check('缺少 TotalCount 且第 1 页满 100 条时继续翻第 2 页拿到 101 台',
+      pages === 2 && all.length === 101, `pages=${pages}, len=${all.length}`);
+  } finally {
+    globalThis.fetch = origF;
+  }
+}
+{
+  // 7c. 国际站账单：传 billEndpoint 时第一步 DescribeInstanceBill 必须直连指定端点
+  const origF = globalThis.fetch;
+  const hitEndpoints = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const host = new URL(url).hostname;
+    const params = new URLSearchParams(init.body || '');
+    hitEndpoints.push(`${params.get('Action')}@${host}`);
+    const p = host === 'business.ap-southeast-1.aliyuncs.com'
+      ? { Success: true, Data: { Items: [{ PretaxAmount: 12.5, Currency: 'USD' }] } }
+      : { Success: false, Code: 'NotSupport' };
+    return { ok: true, status: 200, text: async () => JSON.stringify(p), json: async () => p };
+  };
+  try {
+    const r = await ctx(() => api.getInstanceBill('A', 'B', 'ap-southeast-1', 'i-intl', 'business.ap-southeast-1.aliyuncs.com'));
+    check('传入国际站 billEndpoint 时单机账单直连该端点并拿到 scope=instance',
+      r.scope === 'instance' && r.amount === 12.5 && hitEndpoints[0] === 'DescribeInstanceBill@business.ap-southeast-1.aliyuncs.com',
+      `${JSON.stringify(r)} hits=${hitEndpoints.join(',')}`);
+  } finally {
+    globalThis.fetch = origF;
+  }
+}
+{
+  // 7d. getInstanceDetail 必须区分「查询失败（网络/鉴权错误）」与「真的未找到实例」
+  const origF = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('network timeout'); };
+  try {
+    const d1 = await ctx(() => api.getInstanceDetail('A', 'B', 'ap-northeast-1', 'i-x'));
+    check('网络异常时 getInstanceDetail 返回 QueryFailed 而非谎报 NotFound',
+      d1.status === 'QueryFailed', JSON.stringify(d1));
+  } finally {
+    globalThis.fetch = origF;
+  }
+  globalThis.fetch = async () => {
+    const p = { Code: 'InvalidAccessKeyId.NotFound', Message: 'bad ak' };
+    return { ok: false, status: 400, text: async () => JSON.stringify(p), json: async () => p };
+  };
+  try {
+    const d2 = await ctx(() => api.getInstanceDetail('A', 'B', 'ap-northeast-1', 'i-x'));
+    check('凭据报错时 getInstanceDetail 返回 QueryFailed 而非谎报 NotFound',
+      d2.status === 'QueryFailed', JSON.stringify(d2));
+  } finally {
+    globalThis.fetch = origF;
+  }
+  globalThis.fetch = async () => {
+    const p = { RequestId: 'x', TotalCount: 0, Instances: { Instance: [] } };
+    return { ok: true, status: 200, text: async () => JSON.stringify(p), json: async () => p };
+  };
+  try {
+    const d3 = await ctx(() => api.getInstanceDetail('A', 'B', 'ap-northeast-1', 'i-x'));
+    check('正常空结果时 getInstanceDetail 返回 NotFound',
+      d3.status === 'NotFound', JSON.stringify(d3));
+  } finally {
+    globalThis.fetch = origF;
+  }
+  check('statusChinese 将 QueryFailed 译为「查询失败」',
+    views.statusChinese('QueryFailed') === '查询失败', views.statusChinese('QueryFailed'));
+}
+{
+  // 7e. 每日报表：流量恰好等于阈值时判定「流量已超标，已止损」，脏阈值按 180 处理
+  S = fresh({ gb: 180, status: 'Stopped' });
+  const rep1 = await ctx(() => views.buildReport({
+    users: [{ ...baseUser, traffic_limit: 180 }],
+  }));
+  check('每日报表：流量恰好等于阈值 180GB 判为「流量已超标，已止损」',
+    rep1.includes('流量已超标，已止损'), rep1);
+
+  S = fresh({ gb: 10, status: 'Running' });
+  const rep2 = await ctx(() => views.buildReport({
+    users: [{ ...baseUser, traffic_limit: 'bad_limit' }],
+  }));
+  check('每日报表：脏阈值回退 180GB，不出现 NaN',
+    rep2.includes('阈值 180GB') && !rep2.includes('NaN'), rep2);
 }
 
 globalThis.fetch = realFetch;

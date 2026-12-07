@@ -1,5 +1,5 @@
 function percentEncode(value) {
-  return encodeURIComponent(value).replace(/\+/g, "%20").replace(/\*/g, "%2A").replace(/%7E/g, "~").replace(/'/g, "%27").replace(/\(/g, "%28").replace(/\)/g, "%29");
+  return encodeURIComponent(value).replace(/\+/g, "%20").replace(/!/g, "%21").replace(/\*/g, "%2A").replace(/%7E/g, "~").replace(/'/g, "%27").replace(/\(/g, "%28").replace(/\)/g, "%29");
 }
 function toBase64(buffer) {
   const bytes = new Uint8Array(buffer);

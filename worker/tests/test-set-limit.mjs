@@ -14,11 +14,13 @@
  */
 
 import * as M from '../src/menu-labels.js';
+import * as common from '../src/common.js';
 import {
   parseLimitChoice,
   limitPresetRows,
   setDeviceLimit,
   mainMenuRows,
+  handlePlainText,
 } from '../src/bot-listener.js';
 
 let pass = 0, fail = 0;
@@ -129,6 +131,67 @@ console.log('\n【第四组】主菜单精简后：新项都在，且都无英�
   // 老标签仍能匹配（用户手打「总览」还能用）
   check('老「总览」仍可匹配', M.matchMain(M.LBL_OVERVIEW, M.LBL_OVERVIEW));
   check('老「凭据体检」仍可匹配', M.matchMain(M.LBL_CHECK_CRED, M.LBL_CHECK_CRED));
+}
+
+// ---------------------------------------------------------------------------
+console.log('\n【第五组】设阈值向导状态机防串改与脏值展示');
+{
+  // 5a. 脏阈值 true 在档位菜单里不得被渲染成 ✅ 1GB
+  const dirtyRows = limitPresetRows({ name: '脏值机', instance_id: 'i-dirty', region: 'ap-southeast-6', traffic_limit: true });
+  const dirtyFlat = dirtyRows.flat();
+  check('脏阈值 true 档位菜单按默认 180GB 标记，不得出现 1GB',
+    dirtyFlat.some((t) => t.includes('✅') && t.includes('180GB')) && !dirtyFlat.some((t) => t.includes('1GB')),
+    JSON.stringify(dirtyFlat));
+
+  // 5b. 选机器 A → 点「返回上一步」回到列表 → 输入数字 100 绝不能改掉机器 A 的阈值
+  const store = {};
+  const env = {
+    CDT_GUARD_KV: {
+      get: async (k, t) => (store[k] === undefined ? null : (t === 'json' ? JSON.parse(store[k]) : store[k])),
+      put: async (k, v) => { store[k] = String(v); },
+      delete: async (k) => { delete store[k]; },
+    },
+  };
+  const config = {
+    telegram: { chat_id: '1' },
+    users: [
+      { name: '节点甲', instance_id: 'i-aaaa1111', region: 'ap-southeast-6', traffic_limit: 180 },
+      { name: '节点乙', instance_id: 'i-bbbb2222', region: 'ap-southeast-6', traffic_limit: 180 },
+    ],
+  };
+  await common.saveConfig(env, config);
+
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init?.body || '{}'));
+    return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }), text: async () => '{"ok":true}' };
+  };
+  try {
+    // 进入设阈值选机器页 → 尚未选机器时误输文字不应报错「机器已不在配置里」
+    await handlePlainText(env, config, 'T', '1', M.LBL_SET_LIMIT);
+    sent.length = 0;
+    await handlePlainText(env, config, 'T', '1', '随便打字');
+    const pickWarn = sent.map((m) => m.text || '').join('\n');
+    check('选机器阶段发非按钮文字提示先选机器，不误报「已不在配置里」',
+      !pickWarn.includes('已不在配置里') && pickWarn.includes('选择'),
+      pickWarn);
+
+    // 独立重启流程：进入设阈值 → 选中节点甲 → 点返回上一步 → 再误发 100GB
+    await handlePlainText(env, config, 'T', '1', M.LBL_SET_LIMIT);
+    const btnA = M.buildDeviceButton('节点甲', false, 'i-aaaa1111');
+    await handlePlainText(env, config, 'T', '1', btnA);
+    await handlePlainText(env, config, 'T', '1', M.LBL_BACK_PREV);
+    sent.length = 0;
+    await handlePlainText(env, config, 'T', '1', '100GB');
+
+    const saved = await common.loadConfig(env);
+    check('返回选机器列表后发 100GB 不得误改上一台机器（节点甲）的阈值',
+      saved.users[0].traffic_limit === 180,
+      `实际节点甲阈值=${saved.users[0].traffic_limit}`);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 }
 
 console.log('\n' + '-'.repeat(60));

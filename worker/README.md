@@ -336,10 +336,9 @@ bash menu.sh status        # 只看当前状态
 bash tests/run-all.sh
 ```
 
-**767 项检查**（菜单文案 47 + 命令注册 14 + 集成 119 + 添加账号流程 136
-+ 凭据失效处理 85 + 巡检回执 18 + 机器身份定位 19 + 额度与阈值 36
-+ 阈值自动停机边界 15 + 设阈值与菜单精简 51 + Telegram 发送层 84
-+ 部署脚本 125 + 启动器 18），
+**28 组离线自动化自检**（覆盖菜单文案、命令注册、集成链路、添加账号流程、
+凭据失效与体检、巡检回执、机器身份定位、额度池拆分与关机阈值、阈值停机边界、
+设阈值与状态机、Telegram 发送层、脚本同步协调器、安全防泄露、部署脚本与视窗启动器等），
 不联网、不需要密钥、**不写任何线上数据**。
 
 其中五组专门盯「不报错但会算错 / 会做错 / 会静默失效」的隐蔽问题，值得单独说明：
@@ -385,6 +384,8 @@ powershell -ExecutionPolicy Bypass -File tests/test-launcher.ps1
 ```
 src/
   index.js            主入口：Webhook 路由 + Cron 触发 + 安装自检
+  coordinator.js      Durable Object 串行协调器：并发串行化、KV/DO 配置同步与发信重试队列
+  request-context.js  请求级上下文隔离（AsyncLocalStorage 预算、缓存与取消信号）
   aliyun-sign.js      RPC 签名（手写，含 SignatureType 坑的注释）
   aliyun-api.js       阿里云接口封装（ECS / CDT / BSS，含地域端点坑的注释）
   credential-error.js 凭据错误识别 + 中文翻译（唯一事实来源，零依赖）
@@ -393,34 +394,51 @@ src/
   region-names.js     地域代码 → 中文名映射（唯一事实来源，附官方文档出处）
   add-account.js      机器人内「添加账号」流程（三步向导 + 会话状态机）
   common.js           公共层：时间、格式化、KV 存取、密钥遮蔽、向导会话
-  telegram.js         Telegram 收发（含收密钥后立即删消息）
+  telegram.js         Telegram 收发（含收密钥后立即删消息与分片重试）
   guard.js            巡检核心：决策链、止损、开机、告警冷却
-                        （凭据错误走独立高优先级通道，24 小时提醒）
+                        （凭据错误走独立高优先级通道，7 天内不重复提醒）
   menu-labels.js      菜单文案（与匹配逻辑共用的唯一事实来源）
-  bot-listener.js     菜单、命令、按钮分发（含添加账号流程拦截）
+  bot-listener.js     菜单、命令、按钮分发（含添加账号与设阈值流程拦截）
   views.js            各页面文本构建
-  account-summary.js  按账号汇总
+  account-summary.js  按账号汇总（分内地 / 非内地双池计算）
+  bind-chat.mjs       命令行辅助：安全绑定 Telegram 数字编号到 KV 配置
+  check-config-key.mjs 命令行辅助：核查 KV 中是否已有 config 键
+  probe-worker.mjs    命令行辅助：通过 Cloudflare 接口探测当前账号的 Worker 地址
 tests/
-  run-all.sh              一键跑全部自检（767 项）
-  test-menu-labels.mjs    菜单文案 47 项（含设备名截断 + Python 转义扫描）
-  test-commands.mjs       命令注册一致性 14 项（两份清单比对）
-  test-integration.mjs    集成 119 项（含假 KV 实现）
-  test-add-account.mjs    添加账号流程 136 项（含地域中文名 / 自动命名 / 删机器）
-  test-credential.mjs     凭据失效处理 85 项（分类 / 告警按钮 / 清理 / 体检）
-  test-inspection-reply.mjs  巡检回执文案 18 项（不得出现 [object Object]）
-  test-device-identity.mjs   机器身份定位 19 项（同名前缀不串台）
-  test-quota-limit.mjs    额度口径与关机阈值 36 项（额度按账号 / 阈值非法不关机）
-  test-threshold-live.mjs 阈值自动停机边界 15 项（用线上真实参数跑跨阈序列）
-  test-set-limit.mjs      设阈值与菜单精简 51 项（非法值不写入 / 入口不丢）
-  test-telegram-limits.mjs    Telegram 发送层 84 项（分片 / 转义 / 预算）
-  test-scripts.sh         部署脚本 125 项（结构、安全、演练模式、菜单）
+  run-all.sh              一键跑全部离线自检（28 组测试套件）
+  test-menu-labels.mjs    菜单文案自检（含设备名截断 + 转义扫描）
+  test-commands.mjs       命令注册一致性自检（两份清单比对）
+  test-integration.mjs    集成自检（含假 KV、脱敏、定时路由与软锁互斥）
+  test-add-account.mjs    添加账号流程自检（含地域中文名 / 自动命名 / 重扫 / 删机器）
+  test-credential.mjs     凭据失效处理自检（分类 / 告警按钮 / 清理 / 体检 / 定时对齐）
+  test-inspection-reply.mjs  巡检回执文案自检（不得出现 [object Object]）
+  test-device-identity.mjs   机器身份定位自检（同名前缀不串台）
+  test-quota-limit.mjs    额度口径与关机阈值自检（额度按账号 / 阈值非法不关机）
+  test-quota-pools.mjs    双池额度拆分与账号汇总自检（内地 20GB / 非内地 200GB 独立计量）
+  test-threshold-live.mjs 阈值自动停机边界自检（跨阈序列与防抖）
+  test-set-limit.mjs      设阈值与菜单精简自检（非法值不写入 / 状态机防串改）
+  test-telegram-limits.mjs    Telegram 发送层自检（分片 / 转义 / 预算 / 脱敏）
+  test-config-sync.mjs    协调器 KV/DO 配置同步、鉴权与队列重试自检
+  test-security.mjs       AccessKey 与令牌防泄露自检
+  test-manual-stop-rotation.mjs 手动停机保持与多机预算轮转自检
+  test-stop-gaps.mjs      中间态关机、整轮失败告警与止损优先级自检
+  test-early-warning.mjs  流量突增预警、关机确认与心跳自检
+  test-notify-start.mjs   通知准确性与非阻塞自动开机自检
+  test-cdt-traffic.mjs    CDT 明细分页与请求级缓存自检
+  test-round2-fixes.mjs   第二轮及签名/分页/国际站账单/报表边界回归自检
+  test-round3-fixes.mjs   第三轮扫描告警、周报与分片重发回归自检
+  test-worker-account.mjs / test-bind-chat.mjs / test-config-key.mjs 辅助脚本单测
+  test-scripts.sh / test-login.sh / test-deploy-guard.sh 部署脚本自检
   test-launcher.ps1       Windows 启动器测试（同时覆盖 .bat 垫片）
 menu.sh               交互式主菜单（唯一入口，推荐）
 启动.bat              Windows 双击这个（垫片：再自动调 安装.ps1）
+诊断监控配置.bat      Windows 一键诊断线上监控配置
 安装.ps1              Windows 启动器本体（找 Git Bash → 开菜单，找不到给指引）
 deploy.sh             一键部署（也可被 menu.sh 调用）
 configure.sh          机器清单配置 + 添加账号（可独立跑）
+diagnose-config.sh    诊断线上 KV 监控配置脚本
 lib-ui.sh             终端输出公共库（颜色、ok/warn/err、确认）
+lib-kv.sh             KV 读写与兼容性封装公共库
 lib-preflight.sh      环境体检（缺什么、自动装 Node、Cloudflare 登录引导）
 wrangler.toml         Cloudflare 配置
 ```
@@ -466,6 +484,6 @@ wrangler.toml         Cloudflare 配置
 - [ ] 从旧版（装在服务器上的那套）迁移机器清单（目前需重新填一遍）
 - [ ] 观察一段时间，确认自动止损与自动复活按预期工作
 
-## 许可
+## 免责声明
 
-私有项目，未开源。
+本项目仅供学习与技术交流；强烈建议同时在阿里云费用中心设置预算告警作为最后一道防线。

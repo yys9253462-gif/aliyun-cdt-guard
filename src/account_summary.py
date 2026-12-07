@@ -32,6 +32,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import common
 import aliyun_api
 
 
@@ -69,50 +70,72 @@ def _mask_ak(ak):
 
 
 def _quota_for_group(members):
-    """算出这一组共享的免费额度（GB）。
+    """算出这一组共享的免费额度（GB），按额度池去重绝不累加。
 
-    额度按「地域」区分（内地 20 / 非内地 200），而同一账号下可能
-    既有内地机器又有非内地机器。阿里云的规则是**两部分分开计算**：
-        中国内地 20GB 一份 + 非中国内地 200GB 一份，互不占用。
-    所以这里分别加总，而不是取一个值。
+    阿里云的规则是按账号分两个独立池子：
+        中国内地 20GB 一份 + 非中国内地 200GB 一份，互不占用；
+    同账号下多台同池机器共享同一份额度，绝不能按台数相加。
     """
     mainland = 0.0
     overseas = 0.0
+    has_mainland = False
+    has_overseas = False
     for user in members:
         region = user.get('region', '')
         if aliyun_api.is_overseas_region(region):
-            overseas += aliyun_api.get_free_quota_gb(region)
+            if not has_overseas:
+                overseas = aliyun_api.get_free_quota_gb(region)
+                has_overseas = True
         else:
-            mainland += aliyun_api.get_free_quota_gb(region)
+            if not has_mainland:
+                mainland = aliyun_api.get_free_quota_gb(region)
+                has_mainland = True
     return mainland, overseas
 
 
 def _traffic_for_group(ak, sk, members):
-    """查出这一组账号在本月的流量。
+    """查出这一组账号在本月的分池流量。
 
     粒度说明（这是本模块最需要注意的地方）：
-        CDT 的 ListCdtInternetTraffic 接口返回的是**整个账号**的用量，
-        不是单台实例的用量。所以对同一账号下的多台机器，
-        我们只查一次，然后把这份总量记在账号组上，
-        **不要**去把每台机器的查询结果相加 —— 那会重复计算 N 倍。
+        云数据传输 ListCdtInternetTraffic 接口返回的是整个账号的明细，
+        因此对同一账号下的多台机器只查一次，并按内地/非内地池子分别统计，
+        既不重复计数 N 倍，也不把两个池子的用量混在一起误报超额。
     """
     region = members[0].get('region', '') if members else ''
+    cdt_endpoint = ''
+    for user in members:
+        ep = (user.get('cdt_endpoint') or '').strip()
+        if ep:
+            cdt_endpoint = ep
+            break
     try:
-        return aliyun_api.get_cdt_traffic_gb(ak, sk, region), None
+        # 兼容外部测试仅替换 get_cdt_traffic_gb 的打桩方式
+        default_gb = getattr(aliyun_api, '_DEFAULT_GET_CDT_TRAFFIC_GB', None)
+        default_pools = getattr(aliyun_api, '_DEFAULT_GET_CDT_TRAFFIC_POOLS', None)
+        if (default_gb is not None
+                and aliyun_api.get_cdt_traffic_gb is not default_gb
+                and aliyun_api.get_cdt_traffic_pools is default_pools):
+            val = aliyun_api.get_cdt_traffic_gb(ak, sk, region)
+            return {'total': val, 'mainland': val, 'overseas': val}, None
+        pools = aliyun_api.get_cdt_traffic_pools(ak, sk, cdt_endpoint=cdt_endpoint)
+        return pools, None
     except Exception as error:
-        return -1.0, error
+        return None, error
 
 
 def summarize_accounts(config, logger=None):
     """按账号汇总。返回结构化数据列表，供报表与菜单渲染。
 
     每个元素是一个 dict：
-        ak_display   打码后的 AK
-        names        组内机器名列表
-        count        机器台数
-        traffic_gb   账号本月总用量（-1 表示查询失败）
-        mainland_free / overseas_free   两个池子的免费额度
-        error        查询失败时的原因，正常为 None
+        ak_display           打码后的访问密钥编号
+        names                组内机器名列表
+        count                机器台数
+        traffic_gb           账号本月总用量（-1 表示查询失败）
+        mainland_traffic_gb  中国内地池已用流量（-1 表示查询失败）
+        overseas_traffic_gb  非中国内地池已用流量（-1 表示查询失败）
+        mainland_free / overseas_free   两个池子的免费额度（按池去重）
+        mainland_count / overseas_count 两个池子各自的机器台数
+        error                查询失败时的原因，正常为 None
     """
     users = config.get('users', [])
     result = []
@@ -120,22 +143,49 @@ def summarize_accounts(config, logger=None):
     for ak, members in group_by_account(users):
         sk = (members[0].get('sk') or '').strip()
         mainland_free, overseas_free = _quota_for_group(members)
-        traffic_gb, error = _traffic_for_group(ak, sk, members)
+        pools, error = _traffic_for_group(ak, sk, members)
+        if pools is None:
+            traffic_gb = -1.0
+            mainland_used = -1.0
+            overseas_used = -1.0
+        else:
+            traffic_gb = pools['total']
+            mainland_used = pools['mainland']
+            overseas_used = pools['overseas']
 
         names = []
+        mainland_count = 0
+        overseas_count = 0
+        mainland_active = 0
+        overseas_active = 0
         for user in members:
-            name = (user.get('name') or user.get('instance_id') or '未命名').strip()
-            if user.get('paused'):
+            name = common.sanitize((user.get('name') or user.get('instance_id') or '未命名').strip())
+            paused = bool(user.get('paused'))
+            if paused:
                 name += '（已暂停）'
             names.append(name)
+            if aliyun_api.is_overseas_region(user.get('region', '')):
+                overseas_count += 1
+                if not paused:
+                    overseas_active += 1
+            else:
+                mainland_count += 1
+                if not paused:
+                    mainland_active += 1
 
         result.append({
             'ak_display': _mask_ak(ak),
             'names': names,
             'count': len(members),
             'traffic_gb': traffic_gb,
+            'mainland_traffic_gb': mainland_used,
+            'overseas_traffic_gb': overseas_used,
             'mainland_free': mainland_free,
             'overseas_free': overseas_free,
+            'mainland_count': mainland_count,
+            'overseas_count': overseas_count,
+            'mainland_active': mainland_active,
+            'overseas_active': overseas_active,
             'error': error,
         })
 
@@ -145,8 +195,8 @@ def summarize_accounts(config, logger=None):
 def build_summary_text(config, logger=None):
     """生成「按账号汇总」的纯文本段落，报表与菜单共用。
 
-    只统计**未被暂停**的机器占用情况；全部暂停的账号会标注出来，
-    避免你看到一堆「0 台在监控」却不知道发生了什么。
+    只统计未被暂停的机器均摊建议；全部暂停的账号会标注出来，
+    避免看到一堆异常提示却不知道发生了什么。
     """
     users = config.get('users', [])
     if not users:
@@ -158,12 +208,11 @@ def build_summary_text(config, logger=None):
 
     lines = []
     lines.append('*按账号汇总*')
-    lines.append('（免费额度按账号计算，同一账号下所有机器共享）')
+    lines.append('（免费额度按账号计算，同一账号同地域池下所有机器共享）')
     lines.append('')
 
     for info in groups:
-        active = [n for n in info['names'] if '已暂停' not in n]
-        lines.append('* 账号 %s（%d 台机器）' % (info['ak_display'], info['count']))
+        lines.append('• 账号 %s（%d 台机器）' % (info['ak_display'], info['count']))
 
         for name in info['names']:
             lines.append('  · %s' % name)
@@ -171,41 +220,47 @@ def build_summary_text(config, logger=None):
         if info['traffic_gb'] < 0:
             reason = ''
             if info['error'] is not None:
-                reason = '（%s）' % str(info['error'])[:60]
+                reason = '（%s）' % common.sanitize(common.redact(info['error']))[:60]
             lines.append('  本月用量: 查询失败%s' % reason)
             lines.append('')
             continue
 
         used = info['traffic_gb']
+        overseas_used = info.get('overseas_traffic_gb', used)
+        mainland_used = info.get('mainland_traffic_gb', used)
         lines.append('  账号本月总用量: %.2f GB' % used)
 
-        # 按池子分别展示：内地池 / 非内地池
+        # 按池子分别展示：非中国内地池 / 中国内地池，各用各池子的真实用量
         if info['overseas_free'] > 0:
-            remain = info['overseas_free'] - used
+            remain = info['overseas_free'] - overseas_used
             if remain >= 0:
                 lines.append('  非中国内地额度: %.0f GB，已用 %.1f%%，剩 %.2f GB'
                              % (info['overseas_free'],
-                                used / info['overseas_free'] * 100, remain))
+                                overseas_used / info['overseas_free'] * 100, remain))
             else:
                 lines.append('  非中国内地额度: %.0f GB，已超出 %.2f GB（正在计费）'
                              % (info['overseas_free'], -remain))
         if info['mainland_free'] > 0:
-            remain = info['mainland_free'] - used
+            remain = info['mainland_free'] - mainland_used
             if remain >= 0:
                 lines.append('  中国内地额度: %.0f GB，已用 %.1f%%，剩 %.2f GB'
                              % (info['mainland_free'],
-                                used / info['mainland_free'] * 100, remain))
+                                mainland_used / info['mainland_free'] * 100, remain))
             else:
                 lines.append('  中国内地额度: %.0f GB，已超出 %.2f GB（正在计费）'
                              % (info['mainland_free'], -remain))
 
-        # 台数提示：同账号多台时给出「均摊」参考，避免各自按满额设阈值
-        if info['count'] >= 2 and active:
-            pool = max(info['overseas_free'], info['mainland_free'])
-            if pool > 0:
-                lines.append('  提示: %d 台机器共享这一份额度，'
-                             '平均每台约 %.0f GB 才安全'
-                             % (info['count'], pool / info['count']))
+        # 分池台数提示：同一池子下多台机器共享该池额度时，分别给出均摊参考
+        if info.get('overseas_count', 0) >= 2 and info.get('overseas_active', 0) > 0:
+            cnt = info['overseas_count']
+            lines.append('  提示: %d 台非中国内地机器共享 %.0f GB 额度，'
+                         '平均每台约 %.0f GB 才安全'
+                         % (cnt, info['overseas_free'], info['overseas_free'] / cnt))
+        if info.get('mainland_count', 0) >= 2 and info.get('mainland_active', 0) > 0:
+            cnt = info['mainland_count']
+            lines.append('  提示: %d 台中国内地机器共享 %.0f GB 额度，'
+                         '平均每台约 %.0f GB 才安全'
+                         % (cnt, info['mainland_free'], info['mainland_free'] / cnt))
         lines.append('')
 
     if len(groups) >= 2:

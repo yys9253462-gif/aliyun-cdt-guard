@@ -1,9 +1,10 @@
 import { buildSummaryText, groupByAccount, maskAk, quotaForGroup } from './account-summary.js';
 import { getCdtTrafficPools, getAccountBalance, getCdtTrafficGb, getFreeQuotaGb, getInstanceBill, getInstanceDetail, getInstanceStatus, isOverseasRegion } from './aliyun-api.js';
 import { DEFAULT_BALANCE_LIMIT, DEFAULT_BILL_LIMIT, loadHistory, nowLocal, sanitize } from './common.js';
+import { parseTrafficLimit } from './guard.js';
 import { regionDisplayWithCode } from './region-names.js';
 
-var STATUS_CN = { Running: "运行中", Stopped: "已停止" };
+var STATUS_CN = { Running: "运行中", Stopped: "已停止", QueryFailed: "查询失败", NotFound: "未查到" };
 function statusChinese(status) {
   if (!status) return "未知";
   return STATUS_CN[status] || status;
@@ -51,7 +52,7 @@ async function buildTraffic(config) {
   const lines = ["流量与免费额度", ""];
   for (const { ak, members } of groupByAccount(users)) {
     const sk = String(members[0]?.sk || "").trim();
-    const endpoint = String(members[0]?.cdt_endpoint || "").trim();
+    const endpoint = String(members.find((m) => String(m?.cdt_endpoint || "").trim())?.cdt_endpoint || "").trim();
     lines.push(`· 账号 ${maskAk(ak)}（${members.length} 台机器）`);
     const active = members.filter((u) => !u?.paused);
     if (!active.length) {
@@ -83,7 +84,7 @@ async function buildTraffic(config) {
     lines.push("  机器:");
     for (const user of members) {
       const name = sanitize(user?.name || user?.instance_id);
-      const limit = Number(user?.traffic_limit ?? 180);
+      const limit = parseTrafficLimit(user?.traffic_limit).limitGb;
       const paused = user?.paused ? "（已暂停）" : "";
       lines.push(`    · ${name} [${regionDisplayWithCode(user?.region || "")}] 阈值 ${limit.toFixed(0)} GB${paused}`);
     }
@@ -273,7 +274,7 @@ async function buildReport(config) {
     const name = sanitize(String(user?.name || "").trim() || user?.instance_id || "未命名");
     const instanceId = String(user?.instance_id || "").trim();
     const region = String(user?.region || "").trim();
-    const quota = Number(user?.traffic_limit ?? 180);
+    const quota = parseTrafficLimit(user?.traffic_limit).limitGb;
     if (user?.paused) {
       lines.push(`\xB7 ${name}`);
       lines.push("  监控: 已暂停");
@@ -326,7 +327,7 @@ async function buildReport(config) {
     }
     let verdict;
     if (trafficGb < 0) verdict = "流量查询异常";
-    else if (trafficGb > quota) verdict = "流量已超标，已止损";
+    else if (trafficGb >= quota) verdict = "流量已超标，已止损";
     else if (percent >= 80) verdict = "流量接近阈值，注意";
     else verdict = "正常";
     lines.push(`\xB7 ${name}（${detail.spec}）`);

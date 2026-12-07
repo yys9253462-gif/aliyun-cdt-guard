@@ -11,8 +11,10 @@ function isAuthorized(config, chatId, senderId = chatId) {
   const allowed = String(config?.telegram?.chat_id || "").trim();
   if (!allowed || String(chatId ?? "").trim() !== allowed) return false;
   if (!allowed.startsWith("-")) return String(senderId ?? "").trim() === allowed;
-  const admins = (config?.telegram?.admin_ids || []).map(String);
-  return admins.includes(String(senderId ?? ""));
+  const sender = String(senderId ?? "").trim();
+  if (!sender) return false;
+  const admins = (config?.telegram?.admin_ids || []).map((x) => String(x ?? "").trim()).filter(Boolean);
+  return admins.includes(sender);
 }
 function mainMenuRows() {
   return [
@@ -37,8 +39,7 @@ function limitDeviceRows(config, page = 0) {
   return rows;
 }
 function limitPresetRows(user) {
-  const current = Number(user?.traffic_limit);
-  const cur = Number.isFinite(current) && current > 0 ? current : 180;
+  const cur = parseTrafficLimit(user?.traffic_limit).limitGb;
   const presets = isOverseasRegion(user?.region) ? [50, 100, 150, 180, 190, 200] : [5, 10, 15, 18, 19, 20];
   if (!presets.includes(cur)) presets.push(cur);
   const rows = [];
@@ -320,6 +321,8 @@ async function sendDeviceActions(token, chatId, user) {
 }
 async function sendLimitDeviceList(token, chatId, config, env = null, page = 0) {
   if (env) {
+    // 回到选机器阶段必须清空上次选中的机器，防止误输入数字改到上一台机器的阈值
+    await setCurrentDevice(env, chatId, "");
     await setLimitWizard(env, chatId, { step: "pick" });
     await setNavigation(env, chatId, { mode: "limit", page });
   }
@@ -527,7 +530,15 @@ function buildInspectionReply(summary) {
 }
 async function handlePlainText(env, config, token, chatId, text, messageId = null) {
   const raw = String(text || "").trim();
-  if (matchMain(raw, LBL_BACK_MAIN) || matchMain(raw, LBL_ADD_CANCEL)) {
+  if (matchMain(raw, LBL_BACK_MAIN)) {
+    await resetNavigation(env, chatId);
+    await sendMainMenu(token, chatId, env);
+    return;
+  }
+  if (matchMain(raw, LBL_ADD_CANCEL)) {
+    if (await handleAddAccountStep(env, token, chatId, raw, messageId)) {
+      return;
+    }
     await resetNavigation(env, chatId);
     await sendMainMenu(token, chatId, env);
     return;
@@ -686,13 +697,20 @@ async function handlePlainText(env, config, token, chatId, text, messageId = nul
     }
     await setCurrentDevice(env, chatId, user.instance_id || "");
     if (await getLimitWizard(env, chatId)) {
+      await setLimitWizard(env, chatId, { step: "preset" });
       await sendLimitPresets(token, chatId, user);
       return;
     }
     await sendDeviceActions(token, chatId, user);
     return;
   }
-  if (await getLimitWizard(env, chatId)) {
+  const activeLimitWizard = await getLimitWizard(env, chatId);
+  if (activeLimitWizard) {
+    if (activeLimitWizard.step === "pick") {
+      await sendText(token, chatId, "请先从下方列表选择一台机器（或发送 /cancel 取消）。");
+      await sendLimitDeviceList(token, chatId, config, env);
+      return;
+    }
     const currentKey2 = await getCurrentDevice(env, chatId);
     const current2 = resolveCurrentDevice(config, currentKey2);
     if (!current2) {

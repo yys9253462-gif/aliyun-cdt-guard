@@ -851,6 +851,82 @@ console.log('--- 15. 🔴 删除失效机器（用户诉求：失效/已删的�
   }
 }
 
+console.log('--- 16. 回归：扫描临时失败后点「重新扫描」与主流程点「取消添加」 ---');
+{
+  const bot = await import('../src/bot-listener.js');
+  // 16a. 首次扫描遇到限流/网络异常（CRED_UNKNOWN），点「重新扫描」不得把按钮当 Secret 拒绝
+  {
+    const env = freshEnv();
+    await common.saveConfig(env, { telegram: { chat_id: CHAT }, users: [] });
+    let failFirstScan = true;
+    const sent = [];
+    const deleted = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, options = {}) => {
+      const u = String(url);
+      if (u.includes('api.telegram.org')) {
+        const body = JSON.parse(options.body || '{}');
+        const method = u.split('/').pop();
+        if (method === 'sendMessage') sent.push(body);
+        if (method === 'deleteMessage') deleted.push(body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }), text: async () => '{"ok":true}' };
+      }
+      const params = new URLSearchParams(options.body || '');
+      const action = params.get('Action');
+      let payload = { RequestId: 'x' };
+      if (action === 'DescribeRegions') {
+        if (failFirstScan) {
+          // 第一次扫描期间所有重试都模拟阿里云持续网络异常，确保真正进入 CRED_UNKNOWN 分支
+          payload = { Code: 'ServiceUnavailable', Message: 'network busy' };
+        } else {
+          payload = { Regions: { Region: [{ RegionId: 'ap-northeast-1' }] } };
+        }
+      } else if (action === 'DescribeInstances') {
+        payload = { TotalCount: 1, Instances: { Instance: [{ InstanceId: 'i-retry01', InstanceName: '东京重试机', Status: 'Running' }] } };
+      }
+      const txt = JSON.stringify(payload);
+      return { ok: true, status: 200, json: async () => payload, text: async () => txt };
+    };
+    try {
+      await addAccount.startAddAccount(env, TOKEN, CHAT);
+      await addAccount.handleAddAccountStep(env, TOKEN, CHAT, 'LTAI5tTestRetryFake0001', 301);
+      await addAccount.handleAddAccountStep(env, TOKEN, CHAT, 'FakeSecretForRetryTest0123456789', 302);
+
+      const midWizard = await common.getWizard(env, CHAT);
+      check('首次扫描遇临时失败后，向导已保留密钥并进入可重扫状态',
+        midWizard?.step === addAccount.STEP_CONFIRM && midWizard?.sk === 'FakeSecretForRetryTest0123456789',
+        JSON.stringify(midWizard));
+
+      failFirstScan = false;
+      sent.length = 0;
+      await addAccount.handleAddAccountStep(env, TOKEN, CHAT, L.LBL_ADD_RESCAN, 303);
+      const reply = sent.map((m) => m.text || '').join('\n');
+      check('点「重新扫描」不再误报 Secret 太短，且成功扫出机器',
+        !reply.includes('看起来不对') && reply.includes('东京重试机'),
+        reply.slice(0, 200));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // 16b. 通过 bot.handlePlainText 完整入口点「取消添加」，必须给出明确取消回执且清掉向导
+  {
+    const env = freshEnv();
+    const config = { telegram: { chat_id: CHAT }, users: [] };
+    await common.saveConfig(env, config);
+    const calls = installFakeFetch();
+    await addAccount.startAddAccount(env, TOKEN, CHAT);
+    calls.sendMessage.length = 0;
+
+    await bot.handlePlainText(env, config, TOKEN, CHAT, L.LBL_ADD_CANCEL, 401);
+    const reply = allText(calls);
+    check('经由文本主入口点「取消添加」后向导已清空', (await common.getWizard(env, CHAT)) === null);
+    check('经由文本主入口点「取消添加」回复了「没有改动任何配置」确认',
+      reply.includes('已取消添加账号') && reply.includes('没有改动任何配置'),
+      reply.slice(0, 160));
+  }
+}
+
 // ---------------------------------------------------------------------------
 console.log('');
 console.log('==========================================');

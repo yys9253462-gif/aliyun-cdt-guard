@@ -99,29 +99,33 @@ def _track_status_change(user, config, state, name, key, status, extra=''):
         record['last_status'] = status
         LOG.info('[%s] 实例状态变化：%s -> %s', name, previous, status)
 
+        if status == 'Running':
+            record.pop('stopped_by_guard', None)
+
         # 只在「运行中 -> 已停止」这个方向告警，这是业务受影响的方向。
-        # 反方向（已停止 -> 运行中）由 _try_start 的「已恢复运行」负责，不重复。
+        # 若上一轮是本脚本刚主动执行超额止损关机，则属于预期停机，绝不误报意外掉线。
         if previous == 'Running' and status == 'Stopped':
+            if record.pop('stopped_by_guard', False):
+                LOG.info('[%s] 实例停机由本脚本超额止损触发，跳过意外停机告警', name)
+                return
             event_key = '%s:status_down' % key
             if common.event_allowed(state, event_key, 'status_down', common.NOTIFY_COOLDOWN):
+                extra_line = ('说明: %s\n' % common.sanitize(extra)) if extra else ''
                 msg = ('机器: %s\n'
-                       '状态变化: 运行中 -> 已停止%s\n'
+                       '状态变化: 运行中 -> 已停止\n'
                        '%s'
                        '如果这不是你主动关的，说明实例被意外停机了。\n'
                        '脚本会按现有规则处理（流量安全时自动开机）。'
-                       % (common.sanitize(name), extra,
-                          '说明: %s\n' % extra if extra else ''))
+                       % (common.sanitize(name), extra_line))
                 if send_alert(config, '实例已停止', msg, 'warn', LOG):
                     common.mark_event(state, event_key, 'status_down')
 
 
 def _check_quota_progress(user, config, state, name, key, traffic_gb, region):
-    """免费额度进度提醒：用量跨过 80% / 95% 档位时各提醒一次。
+    """免费额度进度提醒：用量跨过 80% / 95% 档位时按最高命中档位提醒一次。
 
-    为什么有用：
-        止损阈值是「你设的线」，而免费额度是「阿里云的钱包」。
-        两者不一定重合 —— 如果阈值设得比免费额度高，你会在阈值内就开始花钱。
-        所以在接近免费额度上限时提前打招呼，让你有时间决策。
+    为什么按从高到低检查：
+        若用量突发直接越过 95%，只应发出 95% 危险告警，绝不同轮补发 80% 提醒造成刷屏。
     """
     if traffic_gb < 0:
         return
@@ -130,28 +134,31 @@ def _check_quota_progress(user, config, state, name, key, traffic_gb, region):
         return
     percent = traffic_gb / free_gb * 100.0
 
-    for level in common.QUOTA_WARN_LEVELS:
+    for level in sorted(common.QUOTA_WARN_LEVELS, reverse=True):
         if percent < level:
             continue
         event_key = '%s:quota_%d' % (key, level)
-        # 95% 档位一旦发过，就不再单独发 80% 的（避免同时补发两条）
-        if level == 80 and not common.event_allowed(
-                state, '%s:quota_95' % key, 'quota_95', common.QUOTA_COOLDOWN):
-            break
         if not common.event_allowed(state, event_key, 'quota_%d' % level,
                                     common.QUOTA_COOLDOWN):
-            continue
+            # 最高命中档位已在冷却期内，不再降级补发低档位提醒
+            break
         area = '非中国内地' if aliyun_api.is_overseas_region(region) else '中国内地'
         remain = free_gb - traffic_gb
+        if remain >= 0:
+            remain_text = '剩余 %.2f GB' % remain
+        else:
+            remain_text = '已超出 %.2f GB' % (-remain)
         msg = ('机器: %s\n'
                '本月已用流量: %.2f GB\n'
                '免费额度: %.0f GB/月（%s）\n'
-               '已使用 %.1f%%，剩余 %.2f GB%s'
-               % (common.sanitize(name), traffic_gb, free_gb, area, percent, remain,
+               '已使用 %.1f%%，%s%s'
+               % (common.sanitize(name), traffic_gb, free_gb, area, percent, remain_text,
                   '\n注意: 免费额度已用尽，继续跑将开始产生费用。' if remain <= 0 else ''))
         level_name = '免费额度已用尽' if remain <= 0 else '免费额度即将用尽'
         if send_alert(config, level_name, msg, 'warn' if level < 95 else 'danger', LOG):
             common.mark_event(state, event_key, 'quota_%d' % level)
+        # 命中并处理最高档位后即止，避免同轮重复发送低档位提醒
+        break
 
 
 def _check_money(user, config, state, name, key):
@@ -239,18 +246,27 @@ def check_one(user, config, state):
                    '关机阈值设为 %.0fGB，但本区域免费额度只有 %.0fGB/月。\n'
                    '超出 %.0fGB 的部分会真实产生费用，阈值内也可能在花钱。\n'
                    '建议把阈值设到免费额度以内（例如 %.0fGB）。'
-                   % (name, limit_gb, free_gb, limit_gb - free_gb, max(free_gb - 20, 1)))
+                   % (common.sanitize(name), limit_gb, free_gb,
+                      limit_gb - free_gb, max(free_gb - 20, 1)))
             LOG.warning('[%s] 阈值 %.0fGB 高于免费额度 %.0fGB，存在付费风险',
                         name, limit_gb, free_gb)
             if send_alert(config, '流量阈值高于免费额度', msg, 'warn', LOG):
                 common.mark_event(state, warn_key, 'quota_warn')
 
     try:
-        traffic_gb = aliyun_api.get_cdt_traffic_gb(ak, sk, region)
+        cdt_endpoint = (user.get('cdt_endpoint') or '').strip()
+        if cdt_endpoint:
+            traffic_gb = aliyun_api.get_cdt_traffic_gb(
+                ak, sk, region, cdt_endpoint=cdt_endpoint)
+        else:
+            traffic_gb = aliyun_api.get_cdt_traffic_gb(ak, sk, region)
         status = aliyun_api.get_instance_status(ak, sk, region, instance_id, resource_group)
 
         if status is None:
-            LOG.error('[%s] 未找到实例 %s，请检查实例 ID 与地域是否匹配', name, instance_id)
+            _handle_check_failure(
+                state, config, name, key,
+                '未找到实例 %s，请检查实例编号、地域与资源组配置是否匹配' % instance_id,
+            )
             return
 
         # 流量与状态都拿到了，说明监控是「睁眼」的，清掉失败计数
@@ -304,12 +320,14 @@ def _try_start(user, config, state, name, key, traffic_gb):
         aliyun_api.start_instance(user['ak'], user['sk'], user['region'], user['instance_id'])
         LOG.info('[%s] 已下发开机指令，等待进入 Running...', name)
     except Exception as error:
+        safe_err = common.redact(error)
+        LOG.error('[%s] 开机指令下发失败: %s', name, safe_err)
         count = common.bump_counter(state, key, 'start_failures')
         msg = ('机器: %s\n当前流量: %.2fGB%s\n'
                '开机指令下发失败: %s\n'
                '累计失败 %d 次，脚本将每 %d 分钟自动重试，无需手动干预。'
                % (common.sanitize(name), traffic_gb, _fmt_balance(user),
-                  common.sanitize(error), count, RESOURCE_RETRY_COOLDOWN // 60))
+                  common.sanitize(safe_err), count, RESOURCE_RETRY_COOLDOWN // 60))
         if common.event_allowed(state, key, 'start_failed'):
             if send_alert(config, '开机失败', msg, 'danger', LOG):
                 common.mark_event(state, key, 'start_failed')
@@ -336,7 +354,10 @@ def _try_start(user, config, state, name, key, traffic_gb):
 
     if started:
         common.clear_counter(state, key, 'start_failures')
-        state.setdefault(key, {}).pop('last_retry_ts', None)
+        rec = state.setdefault(key, {})
+        rec.pop('last_retry_ts', None)
+        rec.pop('stopped_by_guard', None)
+        rec['last_status'] = 'Running'
         LOG.info('[%s] 实例已恢复运行', name)
         if common.event_allowed(state, key, 'resumed'):
             msg = ('机器: %s\n当前流量: %.2fGB%s\n动作: 已自动开机恢复运行'
@@ -364,28 +385,36 @@ def _enforce_stop(user, config, state, name, key, traffic_gb, status, limit_gb):
         try:
             aliyun_api.stop_instance(user['ak'], user['sk'], user['region'], user['instance_id'])
         except Exception as error:
-            LOG.error('[%s] 关机指令下发失败: %s', name, common.redact(error))
+            safe_err = common.redact(error)
+            LOG.error('[%s] 关机指令下发失败: %s', name, safe_err)
             if common.event_allowed(state, key, 'stop_failed'):
                 msg = ('机器: %s\n当前流量: %.2fGB\n'
                        '止损关机指令下发失败: %s\n'
                        '请立即登录阿里云控制台手动关机！'
-                       % (common.sanitize(name), traffic_gb, common.sanitize(error)))
+                       % (common.sanitize(name), traffic_gb, common.sanitize(safe_err)))
                 if send_alert(config, '止损关机失败', msg, 'danger', LOG):
                     common.mark_event(state, key, 'stop_failed')
             return
+
+        # 标记本轮已由脚本主动执行止损关机，防止下轮状态变为 Stopped 时误报意外停机
+        state.setdefault(key, {})['stopped_by_guard'] = True
 
         if common.event_allowed(state, key, 'overlimit', common.OVERLIMIT_COOLDOWN):
             msg = ('机器: %s\n当前流量: %.2fGB (阈值 %.0fGB)%s\n动作: 已强制关机止损'
                    % (common.sanitize(name), traffic_gb, limit_gb, _fmt_balance(user)))
             if send_alert(config, '流量超标已止损', msg, 'danger', LOG):
                 common.mark_event(state, key, 'overlimit')
-    else:
+    elif status == 'Stopped':
         LOG.info('[%s] 流量超标，实例已处于停止状态', name)
         if common.event_allowed(state, key, 'overlimit', common.OVERLIMIT_COOLDOWN):
             msg = ('机器: %s\n当前流量: %.2fGB (阈值 %.0fGB)%s\n状态: 流量超标，保持关机中'
                    % (common.sanitize(name), traffic_gb, limit_gb, _fmt_balance(user)))
             if send_alert(config, '流量超标提醒', msg, 'warn', LOG):
                 common.mark_event(state, key, 'overlimit')
+    else:
+        # Starting / Stopping 等中间态绝不谎报「已停止」，也不占掉 overlimit 冷却
+        LOG.warning('[%s] 流量超标 %.2fGB / 阈值 %.0fGB，实例处于中间态 %s，等待下轮确认止损',
+                    name, traffic_gb, limit_gb, status)
 
 
 def _handle_check_failure(state, config, name, key, error):
@@ -401,12 +430,25 @@ def _handle_check_failure(state, config, name, key, error):
             common.mark_event(state, key, 'check_failed')
 
 
+def _handle_timeout(user, config, state):
+    """单实例超时统一计入连续失败并在达阈值时发监控异常告警。"""
+    name = user.get('name') or user.get('instance_id', '<未知>')
+    key = user.get('instance_id', '<未知>')
+    _handle_check_failure(
+        state, config, name, key,
+        '单实例巡检超过 %d 秒，已强制跳过以免阻塞其他实例' % USER_CHECK_TIMEOUT,
+    )
+
+
 def check_with_timeout(user, config, state):
     """给单实例巡检加硬超时，避免 SDK 卡死长期占用运行锁。"""
     has_alarm = all(hasattr(signal, attr) for attr in
                     ('SIGALRM', 'ITIMER_REAL', 'setitimer', 'getitimer'))
     if not has_alarm:
-        check_one(user, config, state)
+        try:
+            check_one(user, config, state)
+        except CheckTimeout:
+            _handle_timeout(user, config, state)
         return
 
     previous_handler = signal.getsignal(signal.SIGALRM)
@@ -416,11 +458,7 @@ def check_with_timeout(user, config, state):
     try:
         check_one(user, config, state)
     except CheckTimeout:
-        name = user.get('name') or user.get('instance_id', '<未知>')
-        key = user.get('instance_id', '<未知>')
-        common.bump_counter(state, key, 'check_failures')
-        LOG.error('[%s] 单实例巡检超过 %d 秒，已强制跳过以免阻塞其他实例',
-                  name, USER_CHECK_TIMEOUT)
+        _handle_timeout(user, config, state)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
@@ -433,7 +471,10 @@ def acquire_lock():
     if fcntl is None:
         return True
     try:
-        handle = open(common.LOCK_FILE, 'w')
+        parent = os.path.dirname(os.path.abspath(common.LOCK_FILE))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        handle = open(common.LOCK_FILE, 'a+', encoding='utf-8')
     except OSError:
         return True
     try:

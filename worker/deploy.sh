@@ -17,7 +17,7 @@
 
 set -u
 
-DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 # ⚠️ 这里用 return 而不是 exit：本文件会被 menu.sh 引用，
 #    顶层 exit 会把菜单一起杀掉（configure.sh 里踩过这个坑）。
 #    只有「直接运行」时才该退出，那种情况下 return 的效果等同于结束。
@@ -68,10 +68,17 @@ wrangler_cmd() {
 
 WRANGLER="$(wrangler_cmd)"
 
-# 统一的调用封装：所有地方都走它，方便换实现
+# 统一的调用封装：实时按优先级定位并带引号执行，避免顶层缓存过期或无引号词拆分
 wrun() {
-  # shellcheck disable=SC2086
-  $WRANGLER "$@"
+  if [ -x "node_modules/.bin/wrangler" ]; then
+    "node_modules/.bin/wrangler" "$@"
+  elif [ -x "node_modules/.bin/wrangler.cmd" ]; then
+    "node_modules/.bin/wrangler.cmd" "$@"
+  elif command -v wrangler >/dev/null 2>&1; then
+    wrangler "$@"
+  else
+    npx wrangler "$@"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -107,14 +114,19 @@ check_env() {
   else
     warn "还没安装部署工具（wrangler），现在自动安装..."
     printf "   这一步会联网下载，可能要一两分钟，请耐心等。\n\n"
-    if ! npm install --no-audit --no-fund 2>&1 | tail -8; then
-      err "自动安装失败。"
+    local npm_out="" npm_rc=0
+    npm_out="$(npm install --no-audit --no-fund 2>&1)" || npm_rc=$?
+    if [ -n "$npm_out" ]; then
+      printf '%s\n' "$npm_out" | tail -8
+    fi
+    if [ "$npm_rc" -ne 0 ]; then
+      err "自动安装失败（退出码 ${npm_rc}）。"
       printf "\n请手动执行这一条，成功后再重新运行本脚本：\n"
       printf "   ${CYAN}npm install${RESET}\n\n"
       printf "如果还失败，常见原因：\n"
       printf "  · 网络连不上 npm（国内可试试换淘宝镜像：\n"
       printf "    ${CYAN}npm config set registry https://registry.npmmirror.com${RESET}）\n"
-      printf "  · Node 版本太老，建议用 18 以上\n"
+      printf "  · Node 版本太老，建议用 22 以上\n"
       return 1
     fi
     # 重算调用方式
@@ -180,9 +192,9 @@ do_create_kv() {
   step "第 3 步 / 创建存储空间（KV）"
 
   # 先看看配置文件里是不是已经有真实的 id 了
-  if grep -qE '^id\s*=\s*"[0-9a-f]{32}"' wrangler.toml; then
+  if grep -qE "^[[:space:]]*id[[:space:]]*=[[:space:]]*[\"'][0-9a-f]{32}[\"']" wrangler.toml; then
     local existing
-    existing="$(grep -E '^id\s*=\s*"[0-9a-f]{32}"' wrangler.toml | head -1)"
+    existing="$(grep -E "^[[:space:]]*id[[:space:]]*=[[:space:]]*[\"'][0-9a-f]{32}[\"']" wrangler.toml | head -1)"
     ok "配置文件里已经填好存储 id 了："
     printf "       %s\n" "$existing"
     ok "复用现有存储，不重复创建同名 KV。"
@@ -190,50 +202,14 @@ do_create_kv() {
   fi
 
   # id 为空 → 复用公共的「补齐」逻辑（先找同名的，没有才建）
-  if ! grep -qE '^id\s*=\s*"[0-9a-f]{32}"' wrangler.toml; then
-    warn "配置文件里的存储 id 是空的（交付包默认如此，属正常）。"
-    printf "     正在云端查找是否已有名为「%s」的存储...\n" "$KV_NAME"
+  warn "配置文件里的存储 id 是空的（交付包默认如此，属正常）。"
+  printf "     正在云端查找是否已有名为「%s」的存储...\n" "$KV_NAME"
 
-    if ensure_kv_id; then
-      return 0
-    fi
-    err "存储没能就绪。"
-    return 1
+  if ensure_kv_id; then
+    return 0
   fi
-
-  printf "正在创建存储空间「%s」...\n" "$KV_NAME"
-  local output
-  output="$(wrun kv namespace create "$KV_NAME" 2>&1)" || {
-    err "创建失败，原始输出如下："
-    printf "%s\n" "$output"
-    return 1
-  }
-  printf "%s\n" "$output"
-
-  # 从输出里抠出 id
-  local kv_id
-  kv_id="$(printf "%s" "$output" | grep -oE '[0-9a-f]{32}' | head -1)"
-
-  if [ -z "$kv_id" ]; then
-    warn "没能自动从输出里找出存储 id。"
-    printf "请你手动看一眼上面输出里的 id（一串 32 位字母数字），\n"
-    read -r -p "然后粘贴到这里： " kv_id
-  fi
-
-  [ -z "$kv_id" ] && { err "没有拿到存储 id，无法继续。"; return 1; }
-
-  # 写回 wrangler.toml
-  local backup="wrangler.toml.bak-$(date +%Y%m%d%H%M%S)"
-  cp wrangler.toml "$backup"
-  if sed -i.tmp -E "s|^id\s*=\s*\".*\"|id = \"$kv_id\"|" wrangler.toml; then
-    rm -f wrangler.toml.tmp
-    ok "存储 id 已写入配置文件（改动前的备份：$backup）"
-    ok "存储 id：$kv_id"
-  else
-    err "写配置文件失败，已从备份恢复。"
-    cp "$backup" wrangler.toml
-    return 1
-  fi
+  err "存储没能就绪。"
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -248,12 +224,18 @@ do_create_kv() {
 WEBHOOK_SECRET_VALUE=""
 
 do_bind_chat_id() {
-  local chat_id raw cfg
+  preflight_use_local_node 2>/dev/null || true
+  local chat_id raw cfg node_bin
+  node_bin="$(command -v node 2>/dev/null || true)"
+  if [ -z "$node_bin" ]; then
+    err "未找到 Node.js，无法绑定 Telegram 数字 ID。"
+    return 1
+  fi
   printf "\n请填写你的 Telegram 数字 ID（不是用户名，也不是机器人 ID）。\n"
   printf "可在 Telegram 中向 @userinfobot 发送 /start 查看你的 ID。\n"
   while true; do
     read -r -p "你的数字 ID： " chat_id || return 1
-    chat_id="$(printf '%s' "$chat_id" | tr -d ' \r\n')"
+    chat_id="$(printf '%s' "$chat_id" | tr -d ' \t\r\n')"
     printf '%s' "$chat_id" | grep -qE '^[1-9][0-9]{4,}$' && break
     err "ID 必须为至少 5 位的正整数，请重新填写。"
   done
@@ -262,7 +244,7 @@ do_bind_chat_id() {
     keys="$(kvx kv key list --binding CDT_GUARD_KV 2>/dev/null)" || {
       err "读取存储失败，未覆盖任何机器配置。"; return 1;
     }
-    missing="$(printf '%s' "$keys" | node src/check-config-key.mjs)" || {
+    missing="$(printf '%s' "$keys" | "$node_bin" src/check-config-key.mjs)" || {
       err "无法确认原配置是否存在，已停止写入。"; return 1;
     }
     if [ "$missing" != "MISSING" ]; then
@@ -272,7 +254,7 @@ do_bind_chat_id() {
     info "这是新存储，尚无配置；将创建初始配置并绑定你的 ID。"
   fi
   cfg="$(mktemp "${TMPDIR:-/tmp}/cdt-chat-XXXXXX.json")" || return 1
-  if ! printf '%s' "$raw" | node src/bind-chat.mjs "$chat_id" > "$cfg"; then
+  if ! printf '%s' "$raw" | "$node_bin" src/bind-chat.mjs "$chat_id" > "$cfg"; then
     rm -f "$cfg"; err "原配置无法解析，已停止写入。"; return 1
   fi
   if kvx kv key put config --binding CDT_GUARD_KV --path "$cfg"; then
@@ -280,6 +262,22 @@ do_bind_chat_id() {
   else
     rm -f "$cfg"; err "ID 写入失败。"; return 1
   fi
+}
+
+# 生成高强度随机网址密钥（优先使用密码学随机数，兜底使用 /dev/urandom）
+generate_strong_secret() {
+  preflight_use_local_node 2>/dev/null || true
+  local val=""
+  if command -v node >/dev/null 2>&1; then
+    val="$(node -e 'process.stdout.write(require("crypto").randomBytes(16).toString("hex"))' 2>/dev/null || true)"
+  fi
+  if ! is_strong_secret "$val"; then
+    val="$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \r\n' || true)"
+  fi
+  if ! is_strong_secret "$val"; then
+    val="cdtguard$(printf %05d%05d%05d%05d%05d%05d $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM)"
+  fi
+  printf '%s' "$val"
 }
 
 do_set_secrets() {
@@ -320,11 +318,13 @@ do_set_secrets() {
   done
 
   if [ -n "$bot_token" ]; then
-    if printf "%s" "$bot_token" | wrun secret put TELEGRAM_BOT_TOKEN >/dev/null 2>&1; then
+    local put_err=""
+    if put_err="$(printf "%s" "$bot_token" | wrun secret put TELEGRAM_BOT_TOKEN 2>&1)"; then
       ok "机器人令牌已写入。"
       do_bind_chat_id || return 1
     else
       err "机器人令牌写入失败。"
+      [ -n "$put_err" ] && printf '%s\n' "$put_err" | tail -8
       return 1
     fi
   else
@@ -336,23 +336,29 @@ do_set_secrets() {
   # ---- Webhook 密钥 ----
   printf "${BOLD}② 网址密钥（自己编一串随机字符）${RESET}\n"
   printf "   作用是让别人猜不到你的机器人入口。随便一串字母数字就行。\n"
-  local suggested
-  suggested="$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || echo '')"
-  [ -z "$suggested" ] && suggested="cdtguard$(printf %05d%05d%05d%05d%05d%05d $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM)"
+  local suggested="" webhook_secret=""
+  suggested="$(generate_strong_secret)"
   printf "   我帮你生成了一串，可以直接回车用它：${CYAN}%s${RESET}\n" "$suggested"
   while :; do
-    read -r -p "   网址密钥： " webhook_secret
+    if ! read -r -p "   网址密钥： " webhook_secret; then
+      err "读取输入失败（输入流已结束），已中止写入密钥。"
+      return 1
+    fi
+    webhook_secret="$(printf '%s' "$webhook_secret" | tr -d ' \t\r\n')"
     [ -z "$webhook_secret" ] && webhook_secret="$suggested"
     is_strong_secret "$webhook_secret" && break
     err "网址密钥至少 24 位，只能用字母、数字、下划线和短横线。直接回车可用我生成的那串。"
   done
-  if printf "%s" "$webhook_secret" | wrun secret put WEBHOOK_SECRET >/dev/null 2>&1; then
+  local ws_err=""
+  if ws_err="$(printf "%s" "$webhook_secret" | wrun secret put WEBHOOK_SECRET 2>&1)"; then
     ok "网址密钥已写入。"
     printf "   请记下它（自检要用）：${BOLD}%s${RESET}\n" "$webhook_secret"
     # 存进全局变量，供第 6 步自动自检使用（见本函数上方注释）
     WEBHOOK_SECRET_VALUE="$webhook_secret"
   else
     err "网址密钥写入失败。"
+    [ -n "$ws_err" ] && printf '%s\n' "$ws_err" | tail -8
+    return 1
   fi
 }
 
@@ -373,7 +379,7 @@ do_deploy() {
   #    用户看不懂，只会以为「包坏了」。
   #    这里提前拦下，用中文说清「该怎么办」——
   #    真正的原因几乎总是「跳过了第 3 步（创建存储）」。
-  if ! grep -qE '^id\s*=\s*"[0-9a-f]{32}"' wrangler.toml; then
+  if ! grep -qE "^[[:space:]]*id[[:space:]]*=[[:space:]]*[\"'][0-9a-f]{32}[\"']" wrangler.toml; then
     err "配置文件里的存储 id 还是空的，现在部署一定失败。"
     printf "\n"
     printf "   原因：这一版交付包的 wrangler.toml 里，存储 id 是**故意留空**的，\n"
@@ -388,9 +394,10 @@ do_deploy() {
   # ⚠️ 第二道守卫（别删）：线上数据主存储在 Durable Object「GuardCoordinator」里。
   #    用一份没有这个绑定的旧代码部署，Cloudflare 会把 DO 连同里面的配置和状态一起删掉。
   #    所以绑定或类缺了任何一个，一律拒绝部署。
-  if ! grep -qE '^\s*class_name\s*=\s*"GuardCoordinator"' wrangler.toml \
-     || ! grep -qE '^\s*name\s*=\s*"CDT_COORDINATOR"' wrangler.toml \
-     || ! grep -qs 'class GuardCoordinator' src/coordinator.js; then
+  #    兼容标准类声明（class GuardCoordinator）与打包还原的类表达式（var/let/const GuardCoordinator = class）。
+  if ! grep -qE "^[[:space:]]*class_name[[:space:]]*=[[:space:]]*[\"']GuardCoordinator[\"']" wrangler.toml \
+     || ! grep -qE "^[[:space:]]*name[[:space:]]*=[[:space:]]*[\"']CDT_COORDINATOR[\"']" wrangler.toml \
+     || ! grep -qsE '^[[:space:]]*(export[[:space:]]+)?(class[[:space:]]+GuardCoordinator([^A-Za-z0-9_$]|$)|(var|let|const)[[:space:]]+GuardCoordinator[[:space:]]*=[[:space:]]*class([^A-Za-z0-9_$]|$))' src/coordinator.js; then
     err "这份代码缺少 Durable Object「GuardCoordinator」，已拒绝部署。"
     printf "\n"
     printf "   原因：线上的配置和状态存放在这个 Durable Object 里，\n"
@@ -451,14 +458,16 @@ do_selfcheck() {
   fi
 
   local worker_url=""
-  worker_url="$(probe_worker_url || true)"
-  if [ -z "$worker_url" ]; then
-    warn "没能确定程序的访问网址，跳过了自动自检。"
-    printf "   部署本身是成功的，只是地址没自动认出来。\n"
-    printf "   你可以到 Cloudflare 后台（dash.cloudflare.com）→ Workers 里\n"
-    printf "   找到名为 cdt-guard 的项目，点进去就能看到它的网址。\n"
-    return 1
-  fi
+  worker_url="$(probe_worker_url 2>/dev/null || true)"
+  case "$worker_url" in
+    https://*) ;;
+    *)
+      warn "没能确定可用的访问网址（探测结果：${worker_url:-空}），跳过了自动自检。"
+      printf "   如果已部署但未开启 workers.dev 子域，或网络异常，请到 Cloudflare 后台\n"
+      printf "   （dash.cloudflare.com → Workers）核对名为 cdt-guard 的项目地址。\n"
+      return 1
+      ;;
+  esac
 
   local secret="${WEBHOOK_SECRET_VALUE:-}"
   if [ -z "$secret" ] && [ -f .webhook-secret ]; then
@@ -515,14 +524,14 @@ do_selfcheck() {
   if [ "$http_code" != "200" ]; then
     warn "自检返回了意外状态码：$http_code"
     printf "   把下面这段内容发给我看看：\n\n"
-    printf "%s\n" "$body" | head -30
+    printf "%s\n" "$body" | head -30 || true
     return 1
   fi
 
   # ---- 200：把自检内容原样展示给用户 ----
   # 自检页面本身就是中文的，直接摊开给用户看最省事，
   # 也能让他自己核对「机器人令牌有没有、Webhook 通不通」。
-  printf "%s\n" "$body" | head -60
+  printf "%s\n" "$body" | head -60 || true
   printf "\n"
 
   # 顺手帮用户判断「到底全好了没有」——
@@ -556,7 +565,7 @@ do_configure() {
   printf "接下来会问你几台机器的信息（每项都有说明）。\n\n"
   printf "现在不想填也可以 —— 直接回车跳过，以后随时执行：\n"
   printf "%b\n\n" "   ${CYAN}bash configure.sh${RESET}"
-  read -r -p "现在就填？(Y/n) " answer
+  read -r -p "现在就填？(Y/n) " answer || answer="n"
   case "$answer" in
     [Nn]*) 
       warn "已跳过。机器人现在收不到任何机器信息，记得稍后补上。"
@@ -705,18 +714,22 @@ run_reset_webhook_secret() {
   printf "网址密钥的作用：让别人猜不到你的机器人入口。\n"
   printf "重设后需要重新部署一次，让 Telegram 知道新地址。\n\n"
 
-  local suggested=""
-  suggested="$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || echo '')"
-  [ -z "$suggested" ] && suggested="cdtguard$(printf %05d%05d%05d%05d%05d%05d $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM $RANDOM)"
+  local suggested="" new_secret=""
+  suggested="$(generate_strong_secret)"
   printf "我帮你生成了一串，直接回车用它：${CYAN}%s${RESET}\n" "$suggested"
   while :; do
-    read -r -p "新网址密钥： " new_secret
+    if ! read -r -p "新网址密钥： " new_secret; then
+      err "读取输入失败（输入流已结束），已取消重设。"
+      return 1
+    fi
+    new_secret="$(printf '%s' "$new_secret" | tr -d ' \t\r\n')"
     [ -z "$new_secret" ] && new_secret="$suggested"
     is_strong_secret "$new_secret" && break
     err "网址密钥至少 24 位，只能用字母、数字、下划线和短横线。直接回车可用我生成的那串。"
   done
 
-  if printf "%s" "$new_secret" | wrun secret put WEBHOOK_SECRET >/dev/null 2>&1; then
+  local ws_err=""
+  if ws_err="$(printf "%s" "$new_secret" | wrun secret put WEBHOOK_SECRET 2>&1)"; then
     ok "新密钥已写入。"
     printf "   新密钥：${BOLD}%s${RESET}\n" "$new_secret"
     WEBHOOK_SECRET_VALUE="$new_secret"
@@ -726,6 +739,7 @@ run_reset_webhook_secret() {
     do_selfcheck
   else
     err "写入失败。请重试，或把报错发给我。"
+    [ -n "$ws_err" ] && printf '%s\n' "$ws_err" | tail -8
     return 1
   fi
   return 0

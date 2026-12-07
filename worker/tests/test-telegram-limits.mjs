@@ -27,6 +27,7 @@ import {
   withPageMarker,
   neutralizeMarkdown,
   sendAlert,
+  sendText,
 } from '../src/telegram.js';
 import {
   resetSubrequestCount,
@@ -209,12 +210,59 @@ for (let i = 0; i < 200 && !budgetErrorSeen; i += 1) {
 }
 check('持续查询最终会触发预算保护', budgetErrorSeen || isSubrequestBudgetExhausted(),
   `已烧掉 ${burned} 个子请求，耗尽=${isSubrequestBudgetExhausted()}`);
-check('预算耗尽后不会再无限发请求（有上限）',
-  getSubrequestCount() <= 50,
-  `计数 ${getSubrequestCount()}`);
+  check('预算耗尽后不会再无限发请求（有上限）',
+    getSubrequestCount() <= 50,
+    `计数 ${getSubrequestCount()}`);
 
-// 恢复 fetch 以免影响后续
-delete globalThis.fetch;
+  // 回归：同账号跨地域（香港 + 杭州）共享账号级余额缓存，不重复消耗子请求
+  resetSubrequestCount();
+  clearBalanceCache();
+  globalThis.fetch = async () => {
+    const body = JSON.stringify({ Success: true, Data: { AvailableAmount: '88.50', Currency: 'USD' } });
+    return { ok: true, status: 200, text: async () => body, json: async () => JSON.parse(body) };
+  };
+  const b1 = await getAccountBalance('AK_CROSS_REGION_01', 'SK_CROSS', 'cn-hongkong');
+  const afterB1 = getSubrequestCount();
+  const b2 = await getAccountBalance('AK_CROSS_REGION_01', 'SK_CROSS', 'cn-hangzhou');
+  const afterB2 = getSubrequestCount();
+  check('同账号跨地域查余额命中同一缓存（不重复消耗子请求）',
+    b1.amount === 88.5 && b2.amount === 88.5 && afterB2 === afterB1,
+    `香港后=${afterB1}, 杭州后=${afterB2}`);
+
+  // 回归：预算已耗尽时查新账号余额必须直接抛出 BudgetExhaustedError，不得静默返回 null 或写入缓存
+  resetSubrequestCount();
+  clearBalanceCache();
+  while (!isSubrequestBudgetExhausted()) {
+    await getAccountBalance(`AK_EXHAUST_${getSubrequestCount()}`, 'SK', 'cn-hangzhou').catch(() => {});
+  }
+  let caughtBudget = false;
+  try {
+    await getAccountBalance('AK_AFTER_EXHAUST', 'SK', 'cn-hangzhou');
+  } catch (e) {
+    caughtBudget = e instanceof BudgetExhaustedError;
+  }
+  check('预算已耗尽时查新账号余额直接抛出 BudgetExhaustedError（不吞异常、不污染缓存）',
+    caughtBudget, `caughtBudget=${caughtBudget}`);
+
+  // 回归：callApi 异常日志必须经脱敏处理，绝不泄露机器人令牌
+  const origErr = console.error;
+  const errLogs = [];
+  console.error = (...a) => errLogs.push(a.join(' '));
+  globalThis.fetch = async (u) => {
+    throw new Error(`fetch failed at ${u}`);
+  };
+  try {
+    const fakeBotToken = '987654321:AAHfake_bot-token_0123456789xyz';
+    await sendText(fakeBotToken, '1', '测试');
+    const joined = errLogs.join('\n');
+    check('Telegram 网络异常日志已脱敏，不含机器人令牌明文',
+      !joined.includes(fakeBotToken), joined);
+  } finally {
+    console.error = origErr;
+  }
+
+  // 恢复 fetch 以免影响后续
+  delete globalThis.fetch;
 
 console.log('\n===== 告警令牌来源回退（第六轮线上抓到的严重 bug）=====');
 

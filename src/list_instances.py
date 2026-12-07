@@ -50,13 +50,13 @@ def region_label(rid):
 
 
 def fetch_one(args):
-    """查单个地域的实例；失败静默返回空列表，不影响整体。"""
+    """查单个地域的实例；单地域失败记录原因但不中断其他地域。"""
     ak, sk, rid = args
     try:
         rows = aliyun_api.list_instances(ak, sk, rid)
-        return rid, rows or []
-    except Exception:
-        return rid, []
+        return rid, rows or [], None
+    except Exception as error:
+        return rid, [], aliyun_api.redact(error)
 
 
 def main():
@@ -79,9 +79,16 @@ def main():
 
     # 2) 并发查各地域的实例，提速
     found = []
+    failed_count = 0
+    first_error = ''
     with cf.ThreadPoolExecutor(max_workers=8) as pool:
         tasks = [(ak, sk, rid) for rid in regions]
-        for rid, rows in pool.map(fetch_one, tasks):
+        for rid, rows, err in pool.map(fetch_one, tasks):
+            if err is not None:
+                failed_count += 1
+                if not first_error:
+                    first_error = '%s: %s' % (rid, err)
+                continue
             for row in rows:
                 found.append({
                     'region': rid,
@@ -90,6 +97,12 @@ def main():
                     'name': row.get('instance_name', '') or '',
                     'status': row.get('status', ''),
                 })
+
+    # 若全部地域均查询失败，绝不以退出码 0 伪装成「0 台实例」
+    if failed_count == len(regions):
+        sys.stderr.write('全部 %d 个地域查询实例均失败（示例：%s）\n'
+                         % (failed_count, first_error))
+        return 1
 
     # 3) 稳定排序后逐行输出 JSON
     found.sort(key=lambda x: (x['region'], x['instance_id']))

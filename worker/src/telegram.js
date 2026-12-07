@@ -1,4 +1,4 @@
-import { sanitize } from './common.js';
+import { redact, sanitize } from './common.js';
 import { operationSignal, requestContext, throwIfCancelled } from './request-context.js';
 
 function splitMessage(text, limit = TG_TEXT_LIMIT) {
@@ -78,12 +78,12 @@ async function callApi(token, method, payload = null, timeoutMs = 15e3) {
     });
     const data = await response.json();
     if (!data.ok) {
-      console.warn(`调用 ${method} 失败:`, JSON.stringify(data).slice(0, 300));
+      console.warn(`调用 ${method} 失败:`, redact(JSON.stringify(data)).slice(0, 300));
       return null;
     }
     return data;
   } catch (error) {
-    console.error(`调用 ${method} 异常:`, error && error.message);
+    console.error(`调用 ${method} 异常:`, redact(error && error.message));
     return null;
   }
 }

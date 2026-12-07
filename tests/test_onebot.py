@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import threading
+import unittest
 
 # 让测试能 import 到 src 下的模块
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -149,7 +150,8 @@ def test_alert_pipeline(base):
         notifier, 'build_silent_logger') else None
 
     ok = notifier.send_alert(cfg, '抢占式实例已自动开机',
-                            '实例 i-abc 检测到停机，已拉起。', logger)
+                            '实例 i-abc 检测到停机，已拉起。',
+                            level='info', logger=logger)
     check('send_alert 返回真', ok is True, '实际返回 %r' % ok)
     check('OneBot 收到告警', len(REQUESTS) >= 1,
           '实际 %d 个请求' % len(REQUESTS))
@@ -188,6 +190,8 @@ def test_unreachable(base):
 # ---------------------------------------------------------------- 主流程
 
 def main():
+    PASSED.clear()
+    FAILED.clear()
     srv, port = start_server()
     base = 'http://127.0.0.1:%d' % port
     print('模拟 OneBot 服务已启动：%s' % base)
@@ -199,6 +203,7 @@ def main():
         test_unreachable(base)
     finally:
         srv.shutdown()
+        srv.server_close()
 
     print('\n' + '=' * 46)
     print('通过 %d 项，失败 %d 项' % (len(PASSED), len(FAILED)))
@@ -209,6 +214,13 @@ def main():
         return 1
     print('=== 全部功能测试通过 ===')
     return 0
+
+
+class TestOneBot(unittest.TestCase):
+    """接入 unittest discover 的 OneBot 功能回归测试入口。"""
+
+    def test_OneBot全套功能用例(self):
+        self.assertEqual(main(), 0, 'OneBot 测试存在失败用例：%r' % FAILED)
 
 
 if __name__ == '__main__':

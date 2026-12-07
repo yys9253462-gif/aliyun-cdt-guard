@@ -68,7 +68,7 @@ id = ""
 # 需要的加密变量（全部用 secret 方式写入）：
 #   TELEGRAM_BOT_TOKEN  —— BotFather 给你的机器人令牌
 #   WEBHOOK_SECRET      —— 自己编的一串随机字符，会出现在 Webhook 网址里
-#   ALIYUN_CONFIG       —— 配置 JSON 字符串（机器清单 / AK / Chat ID）
+#   CONFIG_JSON         —— 可选兜底配置 JSON 字符串（常规配置存在 KV / DO 的 config 键，见 src/common.js）
 [vars]
 # 建议保持为空，密钥走 secret。
 

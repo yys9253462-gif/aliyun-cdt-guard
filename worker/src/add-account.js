@@ -142,6 +142,14 @@ async function handleAddAccountStep(env, token, chatId, text, messageId) {
       return true;
     }
     if (result.credential === CRED_UNKNOWN) {
+      // 保留本次凭据并切入确认态（实例为空），使用户点「重新扫描」能直接重试而非被当成重新输口令
+      await setWizard(env, chatId, {
+        step: STEP_CONFIRM,
+        ak: wizard.ak,
+        sk,
+        instances: [],
+        scanTotal: 0
+      });
       await sendMenu(
         token,
         chatId,

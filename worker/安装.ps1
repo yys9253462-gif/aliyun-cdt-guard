@@ -1,5 +1,5 @@
 ﻿# ===========================================================================
-#  Windows 启动器（双击这个文件就能用）
+#  Windows 启动器（请通过同目录的「启动.bat」双击运行）
 # ===========================================================================
 #  为什么用 PowerShell 而不是纯 .bat：
 #    cmd.exe 读 .bat 默认按 GBK 解码，而文件是 UTF-8 —— 中文全部变乱码，
@@ -18,21 +18,6 @@ $scriptDirEarly = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # ---------------------------------------------------------------------------
 # 解阻塞（去「来自互联网」标记）
-# ---------------------------------------------------------------------------
-# 🔴 这段必须留在 PowerShell 脚本里，**不能**挪到 .bat 里做。实测教训：
-#    .bat 里用 cmd.exe -> powershell.exe -Command "...Unblock-File..." 这种
-#    一行式调用，跑完 40 个带标记的文件**一个都没清掉**（静默失效）；
-#    而同样一句 Unblock-File 写在 .ps1 里执行，52 个文件全部清干净。
-#    原因是 -Command 形式从 cmd 启动时丢了管道上下文。
-#
-#    这一步为什么重要：
-#    从浏览器 / 网盘下载再解压出来的文件，每个都带 NTFS 附加流
-#    Zone.Identifier（ZoneId=3 = 来自互联网）。Windows 于是把它们当可疑文件，
-#    用户看到的现象就是「双击打开、窗口一闪就没了」，偶尔还有安全提示一闪而过。
-#
-# 调用方式：
-#   .bat 先用 -UnblockOnly 静默跑一次（清完就退），再正常启动菜单。
-#   也允许用户手动执行：powershell -File 安装.ps1 -UnblockOnly
 # ---------------------------------------------------------------------------
 function Clear-DownloadTag {
     param([string]$Dir)
@@ -78,25 +63,12 @@ function Pause-Exit($code) {
     Write-Host ""
     Write-Host "  按任意键关闭这个窗口..." -ForegroundColor DarkGray
 
-    # 🔴 这里绝对不能用 Read-Host 当「暂停」（2026-10-11 实测定位的真凶）。
-    #
-    #    现象：用户双击「启动.bat」，窗口一闪就没了，看不到菜单。
-    #    实测（用 .bat -> powershell -File 的真实调用链）：
-    #      Read-Host 返回耗时 = 0.025 秒，且 [Console]::IsInputRedirected = True。
-    #    也就是说在这种调用链下，标准输入被判定为「已重定向」，
-    #    Read-Host 拿到一个「空的输入流」就立刻返回，**根本不等按键**。
-    #    于是 Pause-Exit 形同虚设 -> 脚本 exit -> 窗口关闭 -> 用户看到「闪退」。
-    #
-    #    对照组：同一个窗口里 cmd 的 `pause` 是**正常阻塞**的
-    #    （实测 .bat 末尾的 pause 会老老实实停住并提示「请按任意键继续」）。
-    #
-    #    所以暂停一律交给 cmd 的 pause；它不可用时再退回 Read-Host。
+    # 在 cmd -> powershell -File 链路下 Read-Host 会因 stdin 重定向直接返回，
+    # 因此优先交给 cmd.exe /c pause 阻塞等待按键。
     try {
-        # cmd /c pause 会打印「请按任意键继续. . .」并真正等待
         & cmd.exe /c pause 2>$null | Out-Null
     } catch {
-        # 极端情况（cmd 不可用 / 被策略拦）才退回旧办法
-        [void](Read-Host)
+        try { [void](Read-Host) } catch {}
     }
     exit $code
 }
@@ -106,8 +78,8 @@ Show-Banner
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $menuSh    = Join-Path $scriptDir 'menu.sh'
 
-# ---- 1. 脚本文件在不在 ----
-if (-not (Test-Path $menuSh)) {
+# ---- 1. 脚本文件在不在（必须使用 -LiteralPath，避免目录含 [1] 方括号时被当通配符） ----
+if (-not (Test-Path -LiteralPath $menuSh)) {
     Write-Host "  [错误] 没找到 menu.sh" -ForegroundColor Red
     Write-Host ""
     Write-Host "  请确认「安装.ps1」和 menu.sh 在同一个文件夹里。"
@@ -127,19 +99,35 @@ $candidates = @(
 
 $gitBash = $null
 foreach ($c in $candidates) {
-    if ($c -and (Test-Path $c)) { $gitBash = $c; break }
+    if ($c -and (Test-Path -LiteralPath $c)) { $gitBash = $c; break }
 }
 
 # 再从 PATH 里的 git 反推
 if (-not $gitBash) {
     $gitExe = Get-Command git -ErrorAction SilentlyContinue
-    if ($gitExe) {
+    if ($gitExe -and $gitExe.Source) {
         # git.exe 一般在 Git\cmd\ 下，bash.exe 在 Git\bin\ 或 Git\usr\bin\ 下
         $gitRoot = Split-Path (Split-Path $gitExe.Source -Parent) -Parent
         foreach ($sub in @('bin\bash.exe', 'usr\bin\bash.exe')) {
             $p = Join-Path $gitRoot $sub
-            if (Test-Path $p) { $gitBash = $p; break }
+            if (Test-Path -LiteralPath $p) { $gitBash = $p; break }
         }
+    }
+}
+
+# 兜底查注册表（兼容自定义安装目录且未写入 PATH 的场景）
+if (-not $gitBash) {
+    foreach ($regPath in @('HKLM:\SOFTWARE\GitForWindows', 'HKCU:\SOFTWARE\GitForWindows')) {
+        try {
+            $installPath = (Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop).InstallPath
+            if ($installPath) {
+                foreach ($sub in @('bin\bash.exe', 'usr\bin\bash.exe')) {
+                    $p = Join-Path $installPath $sub
+                    if (Test-Path -LiteralPath $p) { $gitBash = $p; break }
+                }
+            }
+        } catch {}
+        if ($gitBash) { break }
     }
 }
 
@@ -151,14 +139,17 @@ if ($gitBash) {
     Write-Host "  正在打开安装菜单..." -ForegroundColor Yellow
     Write-Host ""
 
-    # 用 bash 打开菜单。cd 到脚本目录，避免相对路径出错。
-    $bashCmd = "cd '$($scriptDir -replace '\\','/')' && bash menu.sh"
-    & $gitBash --login -i -c $bashCmd
+    # 直接以脚本路径参数启动 bash，避免把路径拼进 -c 命令串导致单引号注入或括号语法错误；
+    # 同时设 CHERE_INVOKING=1 防止用户 .bash_profile 自动切回主目录。
+    $env:CHERE_INVOKING = '1'
+    $menuShBash = $menuSh -replace '\\', '/'
+    & $gitBash --login -i $menuShBash
+    $menuExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
 
     Write-Host ""
     Write-Host "  菜单已关闭。" -ForegroundColor DarkGray
     Write-Host "  如果刚才有报错，把上面的内容截图发给作者。" -ForegroundColor DarkGray
-    Pause-Exit 0
+    Pause-Exit $menuExit
 }
 
 # ---- 4. 没找到：给安装指引 ----
@@ -183,7 +174,7 @@ $hasWinget = Get-Command winget -ErrorAction SilentlyContinue
 if (-not $hasWinget) {
     Write-Host "      （你这台电脑好像没有 winget，那就用方案二）" -ForegroundColor DarkGray
 }
-Write-Host "      跑完之后，关掉窗口，重新双击「安装.ps1」。"
+Write-Host "      跑完之后，关掉窗口，重新双击「启动.bat」。"
 Write-Host ""
 Write-Host "  ------------------------------------------------------------" -ForegroundColor DarkGray
 Write-Host ""
@@ -193,13 +184,16 @@ Write-Host "      1. 浏览器打开：https://git-scm.com/download/win" -Foregr
 Write-Host "      2. 网页会自动开始下载，等它下完"
 Write-Host "      3. 双击安装包，一路点「Next / 下一步」"
 Write-Host "         （所有选项用默认的，不用改）"
-Write-Host "      4. 装完关掉窗口，重新双击「安装.ps1」"
+Write-Host "      4. 装完关掉窗口，重新双击「启动.bat」"
 Write-Host ""
 
-$ans = Read-Host "  要现在打开下载页面吗？(y=打开 / 直接回车=关闭)"
+$ans = ""
+try {
+    $ans = Read-Host "  要现在打开下载页面吗？(y=打开 / 直接回车=关闭)"
+} catch {}
 if ($ans -eq 'y' -or $ans -eq 'Y') {
     Start-Process "https://git-scm.com/download/win"
     Write-Host ""
-    Write-Host "  浏览器已打开。装完重新双击「安装.ps1」即可。" -ForegroundColor Green
+    Write-Host "  浏览器已打开。装完重新双击「启动.bat」即可。" -ForegroundColor Green
 }
 Pause-Exit 0

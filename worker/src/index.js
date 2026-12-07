@@ -107,7 +107,8 @@ Webhook 路径已在 /setup 里给出。`
    */
   async scheduled(event, env, ctx) {
     const cron = event?.cron || "";
-    const isInspection = cron === "*/5 * * * *" || cron === "*/5 * * * *";
+    const isInspection = cron === "*/5 * * * *";
+    const isDailyReport = cron === "0 1 * * *";
     const isCredCheck = cron === "0 2 * * *";
     if (isInspection) {
       try {
@@ -120,6 +121,10 @@ Webhook 路径已在 /setup 里给出。`
     }
     if (isCredCheck) {
       await runCredentialCheckCron(env);
+      return;
+    }
+    if (!isDailyReport) {
+      console.log(`[cron] 收到未知定时表达式「${cron}」，跳过执行（请核对 wrangler.toml 的触发器配置）`);
       return;
     }
     try {
@@ -209,7 +214,7 @@ var index_default = {
   scheduled(event, env, ctx) {
     if (env.CDT_COORDINATOR) return coordinator(env).fetch(new Request("https://internal.invalid/internal/cron", {
       method: "POST",
-      headers: { "X-CDT-Internal": env.WEBHOOK_SECRET || "" },
+      headers: { "X-CDT-Internal": String(env.WEBHOOK_SECRET || "").trim() },
       body: JSON.stringify({ cron: event.cron })
     })).then(async (r) => {
       if (!r.ok) throw new Error(`巡检协调失败 ${r.status}`);

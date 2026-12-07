@@ -10,6 +10,8 @@
 import * as common from '../src/common.js';
 import * as guard from '../src/guard.js';
 import * as api from '../src/aliyun-api.js';
+import * as summary from '../src/account-summary.js';
+import * as tg from '../src/telegram.js';
 import { withRequestContext } from '../src/request-context.js';
 
 let pass = 0, fail = 0;
@@ -139,6 +141,47 @@ console.log('--- 4. 不同账号互不影响 ---');
   check('不同账号的提醒键不同', k1 !== k2);
   check('同账号不同池的提醒键不同', k1 !== k3);
   check('提醒键里不含 AccessKey 原文', !k1.includes('LTAI'));
+}
+
+console.log('--- 5. 账号汇总：混合地域必须分池扣减，不误报内地超支 ---');
+{
+  // 同账号既有海外机（已用 50GB）又有内地机（已用 1GB），账号合计 51GB
+  S = { tg: [], stopped: [], started: [], details: [['ap-northeast-1', 50], ['cn-hangzhou', 1]] };
+  const text = await withRequestContext(() => summary.buildSummaryText({
+    users: [
+      u('i-jp', 'ap-northeast-1', 180, 'LTAI-FAKE-MIX-0001'),
+      u('i-hz', 'cn-hangzhou', 18, 'LTAI-FAKE-MIX-0001'),
+    ],
+  }));
+  check('汇总页报账号总用量 51.00 GB', text.includes('51.00 GB'), text);
+  check('汇总页非内地池按 50GB 算剩余 150.00 GB（不混入内地 1GB）',
+    text.includes('非中国内地额度: 200 GB') && text.includes('剩 150.00 GB'), text);
+  check('汇总页中国内地池按 1GB 算剩余 19.00 GB（不得误报超出 31GB）',
+    text.includes('中国内地额度: 20 GB') && text.includes('剩 19.00 GB') && !text.includes('正在计费'), text);
+  check('单账号汇总消息符合电报旧版标记安全规则（无落单星号）', tg.markdownSafe(text), text);
+  check('汇总文案不含旧版不识别的双星号加粗', !/\*\*[^*\s][^*]*\*\*/.test(text), text);
+}
+{
+  // 同账号次位机器配置了自定义端点，汇总时也要能取到；出错时凭据必须脱敏
+  const origFetch = globalThis.fetch;
+  const seenUrls = [];
+  globalThis.fetch = async (url, init) => {
+    seenUrls.push(String(url));
+    const p = { Code: 'UnknownFail', Message: 'boom AccessKeyId=LTAI5tFakeLeakKey0001&AccessKeySecret=FakeSecretLeakValue0123456789' };
+    return { ok: true, status: 200, json: async () => p, text: async () => JSON.stringify(p) };
+  };
+  const text = await withRequestContext(() => summary.buildSummaryText({
+    users: [
+      { name: '主_机', instance_id: 'i-1', region: 'ap-northeast-1', ak: 'LTAI-FAKE-EP-0001', sk: 'S', cdt_endpoint: '' },
+      { name: '副_机', instance_id: 'i-2', region: 'ap-southeast-1', ak: 'LTAI-FAKE-EP-0001', sk: 'S', cdt_endpoint: 'cdt-intl.example.test' },
+    ],
+  }));
+  globalThis.fetch = origFetch;
+  check('同账号首个机器未填自定义端点时能沿用后续成员的端点',
+    seenUrls.some((x) => x.includes('cdt-intl.example.test')), seenUrls.join(','));
+  check('汇总查询异常时错误文本脱敏且不泄露密钥',
+    !text.includes('LTAI5tFa') && !text.includes('LTAI5tFakeLeakKey0001') && !text.includes('FakeSecretLeakValue0123456789'), text);
+  check('机器名含下划线时汇总输出仍保持标记安全', tg.markdownSafe(text), text);
 }
 
 globalThis.fetch = realFetch;

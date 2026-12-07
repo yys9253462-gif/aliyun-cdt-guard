@@ -51,33 +51,63 @@ warn()  { echo -e "${YELLOW}[注意]${NC} $1"; }
 error() { echo -e "${RED}[错误]${NC} $1"; }
 step()  { echo -e "\n${BOLD}${BLUE}==== $1 ====${NC}"; }
 
-# 读取输入，支持默认值；空输入时返回默认值
+# 读取输入，支持默认值；空输入时返回默认值；输入流结束（EOF）时返回非零
 ask() {
-    local prompt="$1" default="${2:-}" answer
+    local prompt="$1" default="${2:-}" answer=""
     if [ -n "$default" ]; then
-        read -r -p "$(echo -e "${CYAN}$prompt${NC} [默认: $default]: ")" answer
-        echo "${answer:-$default}"
+        read -r -p "$(echo -e "${CYAN}$prompt${NC} [默认: $default]: ")" answer || return 1
+        printf '%s\n' "${answer:-$default}"
     else
-        read -r -p "$(echo -e "${CYAN}$prompt${NC}: ")" answer
-        echo "$answer"
+        read -r -p "$(echo -e "${CYAN}$prompt${NC}: ")" answer || return 1
+        printf '%s\n' "$answer"
     fi
 }
 
-# 校验必填项，空值反复询问
+# 校验必填项，空值反复询问；输入流结束时立刻退出防死循环
 ask_required() {
-    local prompt="$1" answer
+    local prompt="$1" answer=""
     while true; do
-        answer=$(ask "$prompt")
-        if [ -n "$answer" ]; then
-            echo "$answer"; return
+        if ! answer=$(ask "$prompt"); then
+            error "读取输入失败（输入流已结束），已中止。" >&2
+            return 1
         fi
-        error "这一项不能为空，请重新输入。"
+        if [ -n "$answer" ]; then
+            printf '%s\n' "$answer"; return 0
+        fi
+        error "这一项不能为空，请重新输入。" >&2
+    done
+}
+
+# 读取数值参数（支持正数或非负数校验），非法输入反复询问
+ask_number() {
+    local prompt="$1" default="$2" mode="$3" answer=""
+    while true; do
+        if ! answer=$(ask "$prompt" "$default"); then
+            error "读取输入失败（输入流已结束），已中止。" >&2
+            return 1
+        fi
+        if printf '%s' "$answer" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+            if [ "$mode" = "positive" ]; then
+                if python3 - "$answer" <<'PY' >/dev/null 2>&1
+import sys
+sys.exit(0 if float(sys.argv[1]) > 0 else 1)
+PY
+                then
+                    printf '%s\n' "$answer"; return 0
+                fi
+                error "这一项必须大于 0，请重新输入。" >&2
+            else
+                printf '%s\n' "$answer"; return 0
+            fi
+        else
+            error "请输入合法数字（不能含字母或符号）。" >&2
+        fi
     done
 }
 
 confirm() {
-    local prompt="$1" answer
-    read -r -p "$(echo -e "${YELLOW}$prompt${NC} (y/n): ")" answer
+    local prompt="$1" answer=""
+    read -r -p "$(echo -e "${YELLOW}$prompt${NC} (y/n): ")" answer || return 1
     [[ "$answer" =~ ^[Yy]$ ]]
 }
 
@@ -154,8 +184,11 @@ setup_python_env() {
 
     if [ $? -ne 0 ]; then
         warn "部分依赖安装失败，尝试使用国内镜像源重装..."
-        "$VENV_DIR/bin/pip" install --quiet -i https://mirrors.aliyun.com/pypi/simple/ \
-            requests aliyun-python-sdk-core aliyun-python-sdk-ecs aliyun-python-sdk-bssopenapi 2>/dev/null
+        if ! "$VENV_DIR/bin/pip" install --quiet -i https://mirrors.aliyun.com/pypi/simple/ \
+            requests aliyun-python-sdk-core aliyun-python-sdk-ecs aliyun-python-sdk-bssopenapi 2>/dev/null; then
+            error "依赖库安装失败（官方源与国内镜像源均失败），请检查网络连接后重试。"
+            exit 1
+        fi
     fi
 
     info "依赖库安装完成"
@@ -304,9 +337,9 @@ auto_pick_instance() {
         [ -z "$iid" ] && continue
         n=$((n + 1))
         if [ -n "$iname" ]; then
-            printf '  %2d) %s  %s  [%s]  %s\n' "$n" "$region_name" "$iid" "$status" "$iname"
+            printf '  %2d) %s  %s  [%s]  %s\n' "$n" "$region_name" "$iid" "$status" "$iname" >&2
         else
-            printf '  %2d) %s  %s  [%s]\n' "$n" "$region_name" "$iid" "$status"
+            printf '  %2d) %s  %s  [%s]\n' "$n" "$region_name" "$iid" "$status" >&2
         fi
         list="${list}${region}|${iid}
 "
@@ -316,11 +349,11 @@ auto_pick_instance() {
         return 0
     fi
 
-    echo ""
-    echo -e "${GREEN}共找到 ${n} 台实例，请选择要监控的那一台：${NC}"
-    echo -e "${CYAN}（输入 0 可改为手动填写）${NC}"
+    echo "" >&2
+    echo -e "${GREEN}共找到 ${n} 台实例，请选择要监控的那一台：${NC}" >&2
+    echo -e "${CYAN}（输入 0 可改为手动填写）${NC}" >&2
     local choice
-    choice=$(ask "输入编号" "1")
+    choice=$(ask "输入编号" "1") || return 0
     case "$choice" in
         ''|*[!0-9]*) return 0 ;;
     esac
@@ -328,7 +361,7 @@ auto_pick_instance() {
         return 0
     fi
     if [ "$choice" -lt 1 ] || [ "$choice" -gt "$n" ]; then
-        warn "编号超出范围，改为手动填写。"
+        warn "编号超出范围，改为手动填写。" >&2
         return 0
     fi
 
@@ -340,8 +373,8 @@ auto_pick_instance() {
     if [ -z "$sel_region" ] || [ -z "$sel_iid" ]; then
         return 0
     fi
-    echo "$sel_region"
-    echo "$sel_iid"
+    printf '%s\n' "$sel_region"
+    printf '%s\n' "$sel_iid"
 }
 
 # 采集单个实例配置，结果写入全局 NEW_USER
@@ -437,7 +470,7 @@ collect_one_instance() {
     echo "  建议填得比免费额度低一些，留点缓冲，例如免费 200GB 就填 180GB。"
     local free_hint="180"
     case "$REGION" in
-        cn-hangzhou|cn-shanghai|cn-beijing|cn-shenzhen|cn-guangzhou|cn-qingdao|cn-zhangjiakou|cn-huhehaote|cn-wulanchabu|cn-chengdu|cn-nanjing|cn-heyuan|cn-wuhan*)
+        cn-hangzhou|cn-shanghai|cn-beijing|cn-shenzhen|cn-guangzhou|cn-qingdao|cn-zhangjiakou|cn-huhehaote|cn-wulanchabu|cn-chengdu|cn-nanjing|cn-fuzhou|cn-zhongwei|cn-heyuan|cn-wuhan*)
             free_hint="18"
             echo -e "  ${CYAN}你选的是中国内地地域，免费额度 20GB，建议阈值填 18 左右。${NC}"
             ;;
@@ -445,39 +478,49 @@ collect_one_instance() {
             echo -e "  ${CYAN}你选的是非中国内地地域，免费额度 200GB，建议阈值填 180 左右。${NC}"
             ;;
     esac
-    LIMIT=$(ask "关机阈值（GB）" "$free_hint")
+    LIMIT=$(ask_number "关机阈值（GB）" "$free_hint" "positive") || return 1
 
     echo ""
     echo "【资源组 ID】仅当你的 RAM 用户被限制在某个资源组内时才需要填，否则直接回车。"
-    RESGROUP=$(ask "资源组 ID（可留空）")
+    RESGROUP=$(ask "资源组 ID（可留空）") || RESGROUP=""
 
     echo ""
     echo "【余额过低提醒】账户余额低于这个数字就发告警，防止欠费被停机。"
     echo -e "  ${CYAN}按上面的货币单位填写，直接回车用默认值 10。填 0 表示关闭这项提醒。${NC}"
-    BALANCE_LIMIT=$(ask "最低余额警戒线" "10")
+    BALANCE_LIMIT=$(ask_number "最低余额警戒线" "10" "nonnegative") || return 1
 
     echo ""
     echo "【本月账单超支提醒】本月账单超过这个数字就发告警。"
     echo -e "  ${CYAN}直接回车表示关闭（推荐先关闭，等你摸清正常花费再打开）。${NC}"
-    BILL_LIMIT=$(ask "账单警戒线（0 表示关闭）" "0")
+    BILL_LIMIT=$(ask_number "账单警戒线（0 表示关闭）" "0" "nonnegative") || return 1
 
-    NEW_USER=$(cat <<EOF
-{
-    "name": "${NAME}",
-    "ak": "${AK}",
-    "sk": "${SK}",
-    "region": "${REGION}",
-    "instance_id": "${INSTANCE}",
-    "traffic_limit": ${LIMIT},
-    "balance_limit": ${BALANCE_LIMIT},
-    "bill_limit": ${BILL_LIMIT},
-    "bill_endpoint": "${BILL_ENDPOINT}",
-    "currency": "${CURRENCY}",
-    "resgroup": "${RESGROUP}",
-    "paused": false
+    # 用 Python 序列化构造单台实例 JSON，彻底杜绝引号/反斜杠等特殊字符导致的注入或破坏
+    NEW_USER=$(NAME="$NAME" AK="$AK" SK="$SK" REGION="$REGION" INSTANCE="$INSTANCE" \
+        LIMIT="$LIMIT" BALANCE_LIMIT="$BALANCE_LIMIT" BILL_LIMIT="$BILL_LIMIT" \
+        BILL_ENDPOINT="$BILL_ENDPOINT" CURRENCY="$CURRENCY" RESGROUP="$RESGROUP" \
+        python3 - <<'PY'
+import json, os
+
+payload = {
+    "name": os.environ["NAME"],
+    "ak": os.environ["AK"],
+    "sk": os.environ["SK"],
+    "region": os.environ["REGION"],
+    "instance_id": os.environ["INSTANCE"],
+    "traffic_limit": float(os.environ["LIMIT"]),
+    "balance_limit": float(os.environ["BALANCE_LIMIT"]),
+    "bill_limit": float(os.environ["BILL_LIMIT"]),
+    "bill_endpoint": os.environ["BILL_ENDPOINT"],
+    "currency": os.environ["CURRENCY"],
+    "resgroup": os.environ["RESGROUP"],
+    "paused": False,
 }
-EOF
-)
+print(json.dumps(payload, ensure_ascii=False))
+PY
+    ) || {
+        error "构造实例配置失败，请检查 Python 环境与输入数值。"
+        return 1
+    }
 }
 
 collect_instances() {
@@ -543,11 +586,15 @@ setup_cron() {
     local report_line="0 9 * * * ${python_bin} ${WORK_DIR}/report.py >> ${WORK_DIR}/report.log 2>&1 #cdt-guard"
 
     if command -v crontab >/dev/null 2>&1; then
-        crontab -l 2>/dev/null | grep -v "cdt-guard" > /tmp/cdt_cron_clean || true
-        echo "$cron_lines" >> /tmp/cdt_cron_clean
-        echo "$report_line" >> /tmp/cdt_cron_clean
-        crontab /tmp/cdt_cron_clean
-        rm -f /tmp/cdt_cron_clean
+        local cron_tmp
+        cron_tmp=$(mktemp) || {
+            error "创建定时任务临时文件失败。"
+            return 1
+        }
+        crontab -l 2>/dev/null | grep -v "cdt-guard" > "$cron_tmp" || true
+        printf '%s\n%s\n' "$cron_lines" "$report_line" >> "$cron_tmp"
+        crontab "$cron_tmp"
+        rm -f "$cron_tmp"
         info "定时任务已设置：每 5 分钟巡检一次，每天 9:00 发送报表"
     else
         warn "当前系统没有 crontab，未能设置定时任务。"
@@ -565,11 +612,12 @@ setup_bot_service() {
 
     # 没配 Telegram 就没必要装这个服务
     local tg_token
-    tg_token=$(python3 -c "
-import json
-with open('$CONFIG_FILE','r',encoding='utf-8') as fp:
-    print((json.load(fp).get('telegram') or {}).get('bot_token',''))
-" 2>/dev/null)
+    tg_token=$(python3 - "$CONFIG_FILE" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fp:
+    print((json.load(fp).get("telegram") or {}).get("bot_token", ""))
+PY
+    )
 
     if [ -z "$tg_token" ]; then
         warn "没有配置 Telegram Bot Token，跳过机器人服务。"
@@ -639,6 +687,58 @@ EOF
     fi
 }
 
+# 精确查找本程序的机器人进程号（通过进程号文件与 /proc 命令行校验，严禁使用模糊强杀命令）
+bot_find_pids() {
+    local target="${WORK_DIR}/bot_listener.py"
+    local pid_file pid cmdline seen=""
+
+    # 优先核验已知的进程号文件
+    for pid_file in "/run/cdt-bot.pid" "${WORK_DIR}/bot.pid"; do
+        if [ -f "$pid_file" ]; then
+            pid=$(tr -dc '0-9' < "$pid_file" 2>/dev/null || true)
+            if [ -n "$pid" ] && [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] && [ -r "/proc/${pid}/cmdline" ]; then
+                cmdline=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+                case " $cmdline " in
+                    *" ${target} "*)
+                        printf '%s\n' "$pid"
+                        seen="${seen} ${pid} "
+                        ;;
+                esac
+            fi
+        fi
+    done
+
+    # 再精确扫描 /proc 下命令行包含完整脚本路径的进程（排除当前脚本与父进程）
+    local proc_dir
+    for proc_dir in /proc/[0-9]*; do
+        [ -r "${proc_dir}/cmdline" ] || continue
+        pid="${proc_dir#/proc/}"
+        [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue
+        case "$seen" in
+            *" ${pid} "*) continue ;;
+        esac
+        cmdline=$(tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)
+        case " $cmdline " in
+            *" ${target} "*)
+                printf '%s\n' "$pid"
+                seen="${seen} ${pid} "
+                ;;
+        esac
+    done
+}
+
+# 安全停止兜底启动的机器人进程（只向精确校验过的进程号发送终止信号）
+bot_stop_fallback() {
+    local pid
+    while IFS= read -r pid; do
+        [ -n "$pid" ] || continue
+        kill -TERM "$pid" 2>/dev/null || true
+    done <<EOF
+$(bot_find_pids)
+EOF
+    rm -f "${WORK_DIR}/bot.pid"
+}
+
 # 判断机器人服务是否在运行，返回 0 表示在跑
 bot_service_running() {
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet cdt-bot 2>/dev/null; then
@@ -647,8 +747,8 @@ bot_service_running() {
     if command -v rc-service >/dev/null 2>&1 && rc-service cdt-bot status 2>/dev/null | grep -q started; then
         return 0
     fi
-    # 兜底：看进程在不在（有些精简系统没有服务管理器）
-    if command -v pgrep >/dev/null 2>&1 && pgrep -f "bot_listener.py" >/dev/null 2>&1; then
+    # 兜底：精确核验机器人进程号（有些精简系统没有服务管理器）
+    if [ -n "$(bot_find_pids)" ]; then
         return 0
     fi
     return 1
@@ -665,15 +765,16 @@ bot_service_ctl() {
         rc-service cdt-bot "$action" 2>/dev/null
         return $?
     fi
-    # 没有服务管理器时直接操作进程
+    # 没有服务管理器时，基于精确进程号停止或重启
     case "$action" in
         stop)
-            pkill -f "bot_listener.py" 2>/dev/null || true
+            bot_stop_fallback
             ;;
         restart)
-            pkill -f "bot_listener.py" 2>/dev/null || true
+            bot_stop_fallback
             sleep 2
             nohup "${VENV_DIR}/bin/python" "${WORK_DIR}/bot_listener.py" >> "${WORK_DIR}/bot.log" 2>&1 &
+            printf '%s\n' "$!" > "${WORK_DIR}/bot.pid"
             ;;
     esac
     return 0
@@ -696,13 +797,14 @@ self_test() {
 
     echo ""
     echo "2) 检查阿里云接口连通性..."
-    "$python_bin" - <<'PY'
+    CDT_GUARD_DIR="$WORK_DIR" "$python_bin" - <<'PY'
 import json, os, sys
-sys.path.insert(0, os.environ.get("CDT_GUARD_DIR", "/opt/cdt-guard"))
+work_dir = os.environ.get("CDT_GUARD_DIR", "/opt/cdt-guard")
+sys.path.insert(0, work_dir)
 import common, aliyun_api
 
 config = common.load_config()
-logger = common.build_logger("self_test", "/opt/cdt-guard/selftest.log")
+logger = common.build_logger("self_test", os.path.join(work_dir, "selftest.log"))
 
 ok_any = False
 for user in config.get("users", []):
@@ -807,12 +909,15 @@ manage_menu() {
         echo -e "${BOLD}${GREEN}===========================================${NC}"
 
         local opt
-        opt=$(ask "请输入序号 1-12")
+        if ! opt=$(ask "请输入序号 1-12"); then
+            info "输入流已结束，退出管理菜单。"
+            exit 0
+        fi
         case "$opt" in
             1) list_instances ;;
             2)
-                collect_one_instance 1
-                NEW_USER="$NEW_USER" CONFIG_FILE="$CONFIG_FILE" python3 - <<'PY'
+                if collect_one_instance 1; then
+                    NEW_USER="$NEW_USER" CONFIG_FILE="$CONFIG_FILE" python3 - <<'PY'
 import json, os
 path = os.environ["CONFIG_FILE"]
 with open(path, "r", encoding="utf-8") as fp:
@@ -820,13 +925,15 @@ with open(path, "r", encoding="utf-8") as fp:
 data.setdefault("users", []).append(json.loads(os.environ["NEW_USER"]))
 with open(path, "w", encoding="utf-8") as fp:
     json.dump(data, fp, ensure_ascii=False, indent=4)
+os.chmod(path, 0o600)
 PY
-                info "已添加新机器"
+                    info "已添加新机器"
+                fi
                 ;;
             3)
                 list_instances
                 local idx
-                idx=$(ask "输入要删除的编号（直接回车取消）")
+                idx=$(ask "输入要删除的编号（直接回车取消）") || idx=""
                 if [ -n "$idx" ]; then
                     IDX="$idx" CONFIG_FILE="$CONFIG_FILE" python3 - <<'PY'
 import json, os
@@ -834,9 +941,14 @@ path = os.environ["CONFIG_FILE"]
 with open(path, "r", encoding="utf-8") as fp:
     data = json.load(fp)
 try:
-    removed = data["users"].pop(int(os.environ["IDX"]))
+    i = int(os.environ["IDX"])
+    users = data.get("users") or []
+    if i < 0 or i >= len(users):
+        raise IndexError("out of range")
+    removed = users.pop(i)
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(data, fp, ensure_ascii=False, indent=4)
+    os.chmod(path, 0o600)
     print("   已删除：%s" % removed.get("name"))
 except Exception:
     print("   编号无效，操作取消")
@@ -846,7 +958,7 @@ PY
             4)
                 list_instances
                 local idx
-                idx=$(ask "输入要切换状态的编号（直接回车取消）")
+                idx=$(ask "输入要切换状态的编号（直接回车取消）") || idx=""
                 if [ -n "$idx" ]; then
                     IDX="$idx" CONFIG_FILE="$CONFIG_FILE" python3 - <<'PY'
 import json, os
@@ -854,10 +966,15 @@ path = os.environ["CONFIG_FILE"]
 with open(path, "r", encoding="utf-8") as fp:
     data = json.load(fp)
 try:
-    user = data["users"][int(os.environ["IDX"])]
+    i = int(os.environ["IDX"])
+    users = data.get("users") or []
+    if i < 0 or i >= len(users):
+        raise IndexError("out of range")
+    user = users[i]
     user["paused"] = not bool(user.get("paused"))
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(data, fp, ensure_ascii=False, indent=4)
+    os.chmod(path, 0o600)
     print("   %s 现在是：%s" % (user.get("name"), "已暂停" if user["paused"] else "监控中"))
 except Exception:
     print("   编号无效，操作取消")
@@ -890,6 +1007,7 @@ data["qq"] = {
 }
 with open(path, "w", encoding="utf-8") as fp:
     json.dump(data, fp, ensure_ascii=False, indent=4)
+os.chmod(path, 0o600)
 PY
                 info "通知配置已更新"
                 # 机器人常驻进程只在启动时读一次 Token，改了配置必须重启才生效
@@ -954,43 +1072,60 @@ PY
             12)
                 list_instances
                 local idx
-                idx=$(ask "输入要修改的编号（直接回车取消）")
+                idx=$(ask "输入要修改的编号（直接回车取消）") || idx=""
                 if [ -n "$idx" ]; then
                     local new_traffic
-                    new_traffic=$(ask "新的流量关机阈值（GB，直接回车保持原值）")
+                    new_traffic=$(ask "新的流量关机阈值（GB，直接回车保持原值）") || new_traffic=""
                     local new_balance
-                    new_balance=$(ask "新的余额过低警戒线（直接回车保持原值，填 0 关闭）")
+                    new_balance=$(ask "新的余额过低警戒线（直接回车保持原值，填 0 关闭）") || new_balance=""
                     local new_bill
-                    new_bill=$(ask "新的账单超支警戒线（直接回车保持原值，填 0 关闭）")
-                    IDX="$idx" NEW_TRAFFIC="$new_traffic" NEW_BALANCE="$new_balance" \
+                    new_bill=$(ask "新的账单超支警戒线（直接回车保持原值，填 0 关闭）") || new_bill=""
+                    if IDX="$idx" NEW_TRAFFIC="$new_traffic" NEW_BALANCE="$new_balance" \
                     NEW_BILL="$new_bill" CONFIG_FILE="$CONFIG_FILE" python3 - <<'PY'
-import json, os
+import json, os, sys
 path = os.environ["CONFIG_FILE"]
 with open(path, "r", encoding="utf-8") as fp:
     data = json.load(fp)
 try:
-    user = data["users"][int(os.environ["IDX"])]
+    i = int(os.environ["IDX"])
+    users = data.get("users") or []
+    if i < 0 or i >= len(users):
+        raise IndexError("out of range")
+    user = users[i]
     changed = []
     if os.environ["NEW_TRAFFIC"].strip():
-        user["traffic_limit"] = float(os.environ["NEW_TRAFFIC"])
+        v = float(os.environ["NEW_TRAFFIC"])
+        if v <= 0:
+            raise ValueError("流量阈值必须大于 0")
+        user["traffic_limit"] = v
         changed.append("流量阈值 -> %.0fGB" % user["traffic_limit"])
     if os.environ["NEW_BALANCE"].strip():
-        user["balance_limit"] = float(os.environ["NEW_BALANCE"])
+        v = float(os.environ["NEW_BALANCE"])
+        if v < 0:
+            raise ValueError("余额警戒线不能为负数")
+        user["balance_limit"] = v
         changed.append("余额警戒线 -> %.2f" % user["balance_limit"])
     if os.environ["NEW_BILL"].strip():
-        user["bill_limit"] = float(os.environ["NEW_BILL"])
+        v = float(os.environ["NEW_BILL"])
+        if v < 0:
+            raise ValueError("账单警戒线不能为负数")
+        user["bill_limit"] = v
         changed.append("账单警戒线 -> %.2f" % user["bill_limit"])
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(data, fp, ensure_ascii=False, indent=4)
+    os.chmod(path, 0o600)
     print("   已更新 %s：" % user.get("name"))
     for item in changed:
         print("     · %s" % item)
     if not changed:
         print("     （没有填写任何新值，未做修改）")
-except Exception:
-    print("   编号无效，操作取消")
+except Exception as exc:
+    print("   编号或数值无效（%s），操作取消" % exc)
+    sys.exit(1)
 PY
-                    info "阈值修改完成"
+                    then
+                        info "阈值修改完成"
+                    fi
                 fi
                 ;;
             *) error "输入无效，请输入 1-12 之间的数字" ;;

@@ -3,7 +3,7 @@ import { localWorker } from './index.js';
 import { withRequestContext } from './request-context.js';
 import { sendMenu, sendText } from './telegram.js';
 
-var GuardCoordinator = class {
+class GuardCoordinator {
   constructor(state, env) {
     this.state = state;
     this.env = env;
@@ -33,7 +33,9 @@ var GuardCoordinator = class {
             if (kvRaw && kvRaw !== raw) {
               const rev = (text) => {
                 try {
-                  return Number(JSON.parse(text)._revision || 0);
+                  const obj = JSON.parse(text);
+                  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return NaN;
+                  return Number(obj._revision || 0);
                 } catch (_) {
                   return NaN;
                 }
@@ -78,10 +80,11 @@ var GuardCoordinator = class {
   }
   async dispatch(request) {
     const url = new URL(request.url), env = this.adaptedEnv();
+    const secret = String(env.WEBHOOK_SECRET || "").trim();
     // 原来这里有 /control/config：带对网址密钥就能读出（GET）或整份替换（PUT）全部配置，
     // 包括所有 AccessKey Secret，且不限制尝试次数。没有任何脚本用它，已移除。
     if (url.pathname === "/internal/cron") {
-      if (url.hostname !== "internal.invalid" || !env.WEBHOOK_SECRET || request.headers.get("X-CDT-Internal") !== env.WEBHOOK_SECRET) return new Response("未找到", { status: 404 });
+      if (url.hostname !== "internal.invalid" || !secret || request.headers.get("X-CDT-Internal") !== secret) return new Response("未找到", { status: 404 });
       const event = await request.json();
       await withRequestContext(() => localWorker.scheduled(event, env, {}));
       return Response.json({ ok: true });
@@ -94,7 +97,7 @@ var GuardCoordinator = class {
       } catch (_) {
         return new Response("未找到", { status: 404 });
       }
-      if (!env.WEBHOOK_SECRET || provided !== env.WEBHOOK_SECRET) return new Response("未找到", { status: 404 });
+      if (!secret || provided !== secret) return new Response("未找到", { status: 404 });
       try {
         const update = await request.clone().json();
         if (Number.isSafeInteger(update.update_id)) id = update.update_id;
@@ -132,9 +135,16 @@ var GuardCoordinator = class {
     return this.serial(async () => {
       const pending = await this.state.storage.get("outbox") || [], remaining = [];
       await withRequestContext(async () => {
+        let token = String(this.env.TELEGRAM_BOT_TOKEN || "").trim();
+        if (!token && pending.length) {
+          try {
+            const config = await loadConfig(this.adaptedEnv());
+            token = String(config?.telegram?.bot_token || "").trim();
+          } catch (_) {
+          }
+        }
         for (const job of pending) {
-          const token = String(this.env.TELEGRAM_BOT_TOKEN || "");
-          const ok = job.kind === "menu" ? await sendMenu(token, job.chatId, job.text, job.rows) : await sendText(token, job.chatId, job.text, job.keyboard);
+          const ok = token && (job.kind === "menu" ? await sendMenu(token, job.chatId, job.text, job.rows) : await sendText(token, job.chatId, job.text, job.keyboard));
           if (!ok && job.attempt < 4) remaining.push({ ...job, attempt: job.attempt + 1 });
           else if (!ok) console.log("[通知] 重试5次仍失败，请检查Telegram连通性");
         }
@@ -143,6 +153,6 @@ var GuardCoordinator = class {
       if (remaining.length) await this.state.storage.setAlarm(Date.now() + 6e4);
     });
   }
-};
+}
 
 export { GuardCoordinator };

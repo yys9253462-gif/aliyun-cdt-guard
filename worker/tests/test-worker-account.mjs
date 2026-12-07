@@ -19,3 +19,5 @@ await assert.rejects(probeWorker('test','cdt-guard','',mock({...base,'/accounts/
 console.log('PASS: permission failure is not undeployed');
 assert.equal((await probeWorker('test','cdt-guard','',mock({...base,'/accounts/current/workers/scripts/cdt-guard/subdomain':{enabled:false}}))).url,'(workers.dev 未启用)');
 console.log('PASS: deployed Worker with disabled route does not reuse stale URL');
+await assert.rejects(probeWorker('bad"\nurl = "https://evil.invalid','cdt-guard','',mock(base)));
+console.log('PASS: token containing quotes or newlines rejected against curl config injection');
