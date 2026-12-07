@@ -83,7 +83,7 @@ import aliyun_api
 import bot_listener as bot
 
 
-MY_CHAT_ID = 7912011729
+MY_CHAT_ID = 1000000000
 OTHER_CHAT_ID = 999999999
 
 

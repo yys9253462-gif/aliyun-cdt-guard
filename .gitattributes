@@ -1,4 +1,4 @@
-# 强制 shell 脚本与 Python 一律用 LF 换行
+# 强制 Shell 脚本、Python、配置文件与文档一律使用 LF 换行
 # 否则 Windows 下提交会转成 CRLF，Linux 上执行报 bad interpreter
 *.sh    text eol=lf
 *.py    text eol=lf
@@ -8,5 +8,18 @@
 # 不钉 eol=lf 的话每次在 Windows 上编辑都会染上一次行尾噪音。
 *.js    text eol=lf
 *.mjs   text eol=lf
+*.toml  text eol=lf
+*.json  text eol=lf
 .gitignore text eol=lf
 .gitattributes text eol=lf
+
+# Windows 批处理与 PowerShell 启动器固定为 CRLF，避免 cmd.exe 将 LF 注释行误当命令执行
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+# 归档交付物按二进制处理，禁止 Git 改写字节
+*.tar   binary
+*.gz    binary
+*.tgz   binary
+*.zip   binary
